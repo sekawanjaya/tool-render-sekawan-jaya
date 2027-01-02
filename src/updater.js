@@ -48,8 +48,10 @@ async function checkForUpdate(currentVersion, fetchImpl) {
     if (!parseVersion(version) || compareVersion(version, currentVersion) <= 0) {
       return { available: false, version, reason: 'sudah-terbaru' };
     }
-    const asset = (rel.assets || []).find(a => /\.csjupdate$/i.test(a.name || '')) ||
-      (rel.assets || []).find(a => /update.*\.zip$/i.test(a.name || ''));
+    // Asset harus persis versi release ini. Release lama bisa ikut
+    // terbawa asset versi sebelumnya; memilih .csjupdate pertama
+    // membuat pop-up mengunduh paket lama dan PASANG mati.
+    const asset = (rel.assets || []).find(a => a.name === `update-v${version}.csjupdate`);
     if (!asset || !asset.browser_download_url) return { available: false, version, reason: 'tidak-ada-paket-update' };
     const url = String(asset.browser_download_url);
     if (!url.startsWith(`https://github.com/${UPDATE_REPO}/releases/download/`)) {
@@ -196,8 +198,7 @@ async function listNewerReleases(currentVersion, fetchImpl) {
       if (rel.draft || rel.prerelease) continue;
       const version = String(rel.tag_name || '').replace(/^v/, '');
       if (!parseVersion(version) || compareVersion(version, currentVersion) <= 0) continue;
-      const asset = (rel.assets || []).find(a => /\.csjupdate$/i.test(a.name || '')) ||
-        (rel.assets || []).find(a => /update.*\.zip$/i.test(a.name || ''));
+      const asset = (rel.assets || []).find(a => a.name === `update-v${version}.csjupdate`);
       if (!asset || !asset.browser_download_url) continue;
       const url = String(asset.browser_download_url);
       if (!url.startsWith(`https://github.com/${UPDATE_REPO}/releases/download/`)) continue;

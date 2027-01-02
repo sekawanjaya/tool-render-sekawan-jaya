@@ -1,4 +1,4 @@
-// Tool Render Sekawan Jaya v1.4.2 — mesin render FFmpeg beneran.
+// Tool Render Sekawan Jaya v1.4.3 — mesin render FFmpeg beneran.
 // Tidak lagi merekam canvas realtime: rencana batch (plan) diterjemahkan
 // ke filtergraph FFmpeg, encoder GPU perangkat diutamakan
 // (NVENC/QSV/AMF/VideoToolbox) dengan fallback CPU libx264.
@@ -202,7 +202,7 @@ const FILTER_FFMPEG = {
   kulit: { brightness: 0.04, saturation: 1.1, warm: 0.06 },
   malam: { brightness: -0.08, contrast: 1.18, saturation: 0.9 },
 };
-function gradeFilters(st) {
+function gradeFilters(st, safe) {
   const f = FILTER_FFMPEG[st.filter] || {};
   const k = clamp(num(st.filterStrength, 60), 0, 100) / 100;
   const adj = st.adjust || {};
@@ -217,7 +217,7 @@ function gradeFilters(st) {
   }
   // Hangat/dingin lewat geser hue di bidang YUV: colorchannelmixer
   // memaksa konversi RGB penuh tiap frame (terukur ~5x lebih lambat).
-  const hueShift = (f.hue || 0) * k - warm * 55;
+  const hueShift = safe ? 0 : (f.hue || 0) * k - warm * 55;
   if (Math.abs(hueShift) > 0.5) out.push(`hue=h=${hueShift.toFixed(1)}`);
   return out;
 }
@@ -246,11 +246,12 @@ function buildRenderArgs(plan, opts) {
   const W = plan.output.w, H = plan.output.h, FPS = plan.output.fps || 30;
   const D = Math.max(0.1, plan.duration);
   const st = plan.settings || {};
+  const safe = Math.round(num(st._safeMode)); // 1=graph aman ringan, 2=ultra aman tanpa teks
   const transDur = st.transition === 'none' ? 0 : clamp(num(st.transitionDur, 0.8), 0, 2.5);
   // Transisi masuk tiap segmen (auto-cut: sesuai energi & gaya).
   const transOf = (i) => {
     const seg = plan.segments[i] || {};
-    const type = seg.transIn || st.transition || 'fade';
+    const type = safe ? 'fade' : (seg.transIn || st.transition || 'fade');
     const dur = type === 'none' ? 0.04 : clamp(num(seg.transDur, transDur), 0.04, 2.5);
     return { type, dur };
   };
@@ -309,7 +310,7 @@ function buildRenderArgs(plan, opts) {
     args.push('-loop', '1', '-framerate', '2', '-t', D.toFixed(3), '-i', st.logo.path);
   }
   let extraInput = songInput0 + plan.songs.length + (logoInput >= 0 ? 1 : 0);
-  const needLight = (st.overlay === 'lightleak' && !st.hidden?.overlay) || (st.effect === 'spotlight' && !st.hidden?.effect);
+  const needLight = !safe && (st.overlay === 'lightleak' && !st.hidden?.overlay) || (st.effect === 'spotlight' && !st.hidden?.effect);
   let lightInput = -1;
   if (needLight) {
     lightInput = extraInput++;
@@ -319,11 +320,11 @@ function buildRenderArgs(plan, opts) {
   const particleSlots = [st.particles1, st.particles2].filter(Boolean);
   const legacyParticles = !particleSlots.length && st.particles && st.particles !== 'none';
   const particleInputs = [];
-  if (!st.hidden?.particles && (legacyParticles || particleSlots.some(p=>(p.count||0)>0 && ((p.mode==='multi'?(p.set||[]).length:p.type&&p.type!=='none'))))) {
+  if (!safe && !st.hidden?.particles && (legacyParticles || particleSlots.some(p=>(p.count||0)>0 && ((p.mode==='multi'?(p.set||[]).length:p.type&&p.type!=='none'))))) {
     const n = legacyParticles ? 1 : particleSlots.length;
     for (let i=0;i<n;i++){ particleInputs.push(extraInput++);
-      const pw = Math.max(120, Math.round(W / 4 / 2) * 2), ph = Math.max(68, Math.round(H / 4 / 2) * 2);
-      args.push('-f', 'lavfi', '-i', `color=c=black:s=${pw}x${ph}:r=${Math.max(10, Math.ceil(FPS / 2))}:d=${D.toFixed(2)}`); }
+      const pw = Math.max(96, Math.round(W / 6 / 2) * 2), ph = Math.max(54, Math.round(H / 6 / 2) * 2);
+      args.push('-f', 'lavfi', '-i', `color=c=black:s=${pw}x${ph}:r=10:d=${D.toFixed(2)}`); }
   }
 
   /* --- filter tiap segmen: cover + zoom/pan mengikuti rencana --- */
@@ -343,13 +344,13 @@ function buildRenderArgs(plan, opts) {
     const rate = clamp(num(seg.rate, 1), 0.4, 1.6);
     // Slowmotion/speed ramp: setpts membagi kecepatan putar segmen.
     chain.push(rate !== 1 ? `setpts=(PTS-STARTPTS)/${rate.toFixed(3)}` : 'setpts=PTS-STARTPTS', `fps=${FPS}`);
-    const z0 = clamp(num(seg.zoomFrom, 1.04), 1, 1.6), z1 = clamp(num(seg.zoomTo, 1.12), 1, 1.8);
+    const z0 = clamp(num(seg.zoomFrom, 1.04), 1, 1.6), z1 = safe ? z0 : clamp(num(seg.zoomTo, 1.12), 1, 1.8);
     // SATU scale per frame langsung dari sumber ke ukuran cover*zoom
     // (dulu cover scale + crop + scale animasi = dua scale penuh).
     // Faktor cover menjaga aspek sumber apa pun; crop akhir jendela
     // output. Visual sama, kerja per frame jauh lebih ringan.
     const ramp = clamp(num(seg.rampExp, 1), 0.4, 2.2);
-    const zp = seg.zoomPeak ? clamp(num(seg.zoomPeak), 1, 1.8) : null;
+    const zp = !safe && seg.zoomPeak ? clamp(num(seg.zoomPeak), 1, 1.8) : null;
     const zRaw = zp
       ? `(if(lt(t\\,${(len * 0.7).toFixed(3)})\\,${z0.toFixed(3)}+(${(zp - z0).toFixed(3)})*pow(t/${(len * 0.7).toFixed(3)}\\,${ramp.toFixed(2)})\\,${zp.toFixed(3)}+(${(z1 - zp).toFixed(3)})*((t-${(len * 0.7).toFixed(3)})/${(len * 0.3).toFixed(3)})))`
       : Math.abs(z1 - z0) > 0.008
@@ -362,7 +363,7 @@ function buildRenderArgs(plan, opts) {
     chain.push(`scale=w='trunc(iw*max(${W}*${zExpr}/iw\,${H}*${zExpr}/ih)/2)*2'` +
       `:h='trunc(ih*max(${W}*${zExpr}/iw\,${H}*${zExpr}/ih)/2)*2'${evalOpt}:flags=fast_bilinear`);
     const panFrom = seg.panFrom != null ? clamp(num(seg.panFrom), -0.2, 0.2) : 0;
-    const panTo = seg.panTo != null ? clamp(num(seg.panTo), -0.2, 0.2) : clamp(num(seg.panX), -0.2, 0.2);
+    const panTo = safe ? panFrom : (seg.panTo != null ? clamp(num(seg.panTo), -0.2, 0.2) : clamp(num(seg.panX), -0.2, 0.2));
     chain.push(`crop=${W}:${H}:x='(iw-${W})/2+${(panFrom * W).toFixed(1)}+${((panTo - panFrom) * W).toFixed(1)}*min(t/${len.toFixed(3)}\\,1)':y='(ih-${H})/2'`);
     chain.push('setsar=1', 'format=yuv420p', 'settb=AVTB');
     graph.push(`[${i}:v]${chain.join(',')}[seg${i}]`);
@@ -399,7 +400,7 @@ function buildRenderArgs(plan, opts) {
     const clean = filters.filter(Boolean);
     if (!clean.length) return;
     const out = `st${stage++}`;
-    graph.push(`[${cur}]${clean.join(',')}[${out}]`);
+    graph.push(`[${cur}]${[...clean, 'format=yuv420p'].join(',')}[${out}]`);
     cur = out;
   };
   const overlayLayer = (layerLabel, x, y) => {
@@ -444,10 +445,10 @@ function buildRenderArgs(plan, opts) {
     cur = out;
   };
 
-  applyChain([`trim=duration=${D.toFixed(3)}`, 'setpts=PTS-STARTPTS', ...gradeFilters(st)]);
+  applyChain([`trim=duration=${D.toFixed(3)}`, 'setpts=PTS-STARTPTS', ...gradeFilters(st, safe)]);
 
   /* --- glitch RGB di titik transisi glitch --- */
-  const glitchSegs = segs.filter(sg => sg.transIn === 'glitch' && sg.start > 0.05).slice(0, 40);
+  const glitchSegs = safe ? [] : segs.filter(sg => sg.transIn === 'glitch' && sg.start > 0.05).slice(0, 16);
   if (glitchSegs.length) {
     const enable = glitchSegs.map(sg =>
       `between(t,${Math.max(0, sg.start - 0.05).toFixed(3)},${(sg.start + Math.min(0.3, num(sg.transDur, 0.3))).toFixed(3)})`).join('+');
@@ -455,8 +456,8 @@ function buildRenderArgs(plan, opts) {
   }
 
   /* --- beat flash transisi: kilat putih singkat di titik potong kuat --- */
-  if (st.beatFlash !== false) {
-    const flashSegs = segs.filter(sg => sg.flash && sg.start > 0.05).sort((a,b)=>num(b.flashStrength)-num(a.flashStrength)).slice(0, 60).sort((a,b)=>a.start-b.start);
+  if (!safe && st.beatFlash !== false) {
+    const flashSegs = segs.filter(sg => sg.flash && sg.start > 0.05).sort((a,b)=>num(b.flashStrength)-num(a.flashStrength)).slice(0, 24).sort((a,b)=>a.start-b.start);
     if (flashSegs.length) {
       const strength = clamp(num(st.beatFlashStrength, 60), 0, 100) / 100;
       const a = (0.5 * strength * Math.max(...flashSegs.map(sg => clamp(num(sg.flashStrength, 0.7), 0, 1)))).toFixed(3);
@@ -475,11 +476,27 @@ function buildRenderArgs(plan, opts) {
     : beats.map(t => ({ t, s: 0.8 }));
   const jedugEnable = (minS, maxS, dur) => {
     const sel = jedugList.filter(jb => jb.s >= minS && jb.s < maxS);
-    return sel.length ? sel.map(jb => `between(t,${jb.t.toFixed(3)},${(jb.t + dur).toFixed(3)})`).join('+') : '0';
+    if (!sel.length) return '0';
+    // Ekspresi between() ratusan beat dievaluasi tiap frame di tiap
+    // filter enable: itu yang membuat potongan merangkak/macet.
+    // Beat lagu teratur: satu ekspresi mod() O(1) menggantikannya.
+    if (sel.length >= 8) {
+      const iv = [];
+      for (let i = 1; i < sel.length; i++) iv.push(sel[i].t - sel[i - 1].t);
+      const sorted = [...iv].sort((a, b) => a - b);
+      const period = sorted[Math.floor(sorted.length / 2)];
+      const regular = period > 0.15 && period < 2 &&
+        iv.filter(v => Math.abs(v - period) <= period * 0.2).length >= iv.length * 0.85;
+      if (regular) {
+        const first = sel[0].t, last = sel[sel.length - 1].t + dur;
+        return `between(t,${first.toFixed(3)},${last.toFixed(3)})*lt(mod(t-${first.toFixed(3)},${period.toFixed(3)}),${dur.toFixed(3)})`;
+      }
+    }
+    return sel.slice(0, 32).map(jb => `between(t,${jb.t.toFixed(3)},${(jb.t + dur).toFixed(3)})`).join('+');
   };
   const strongEnable = jedugEnable(0.75, 9, 0.14);
   const beatEnable = jedugList.length ? jedugEnable(0.55, 9, 0.16) : '0';
-  if (!st.hidden?.overlay && st.overlay && st.overlay !== 'none') {
+  if (!safe && !st.hidden?.overlay && st.overlay && st.overlay !== 'none') {
     const a = clamp(num(st.overlayStrength, 35), 0, 100) / 100 * clamp(num(st.overlayOpacity, 100), 0, 100) / 100;
     const ox = clamp(num(st.overlayX, 50), 0, 100) / 100 * W, oy = clamp(num(st.overlayY, 50), 0, 100) / 100 * H;
     const osz = clamp(num(st.overlaySize, 100), 20, 220) / 100;
@@ -503,7 +520,7 @@ function buildRenderArgs(plan, opts) {
       applyChain([`drawbox=x=12:y=12:w=${W-24}:h=${H-24}:color=0x22d3ee@${(0.85*a).toFixed(2)}:t=3`]);
     }
   }
-  if (!st.hidden?.effect) {
+  if (!safe && !st.hidden?.effect) {
     const a = clamp(num(st.effectStrength, 50), 0, 100) / 100 * clamp(num(st.effectOpacity, 100), 0, 100) / 100;
     const fxList = st.effectMode==='multi' ? (st.effectSet||[]) : st.effectMode==='auto' ? (st.effectAutoSet||[st.effect]) : [st.effect];
     for (const fx of fxList.filter(x=>x&&x!=='none')) {
@@ -566,9 +583,9 @@ function buildRenderArgs(plan, opts) {
     audioChain.push(`alimiter=limit=${Math.pow(10, clamp(num(mix.limiter, -1), -6, 0) / 20).toFixed(3)}`);
   }
   audioChain.push(`atrim=duration=${D.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
-  const layers = Array.isArray(st.layers) ? st.layers.filter(l=>l && !l.hidden) : [];
-  const specLayers = layers.filter(l=>l.kind==='spectrum');
-  const wantSpectrum = st.spectrum && st.spectrum !== 'none' && !st.hidden?.spectrum;
+  const layers = safe ? [] : (Array.isArray(st.layers) ? st.layers.filter(l=>l && !l.hidden) : []);
+  const specLayers = safe ? [] : layers.filter(l=>l.kind==='spectrum');
+  const wantSpectrum = !safe && st.spectrum && st.spectrum !== 'none' && !st.hidden?.spectrum;
   const wantEqBar = st.title && st.title.enabled !== false && st.title.eqBar && !st.hidden?.judul;
   const tapCount = (wantSpectrum?1:0)+specLayers.length;
   if (tapCount) {
@@ -630,7 +647,7 @@ function buildRenderArgs(plan, opts) {
     const x = side > 0 ? cx : side < 0 ? cx - sw / 2 : cx - (mirror ? drawW : sw / 2);
     if (glow > 0) {
       graph.push(`[aspec]${chain.join(',')},split=3[specMain][specGlowSrc][specFlipSrc]`);
-      graph.push(`[specGlowSrc]scale=iw/2:ih/2:flags=fast_bilinear,gblur=sigma=${Math.max(1, glow / 4).toFixed(1)},scale=${mirror ? drawW * 2 : drawW}:${sh}:flags=fast_bilinear,format=yuv420p[specGlow]`);
+      graph.push(`[specGlowSrc]scale=iw/4:ih/4:flags=fast_bilinear,gblur=sigma=${Math.max(1, glow / 6).toFixed(1)},scale=${mirror ? drawW * 2 : drawW}:${sh}:flags=fast_bilinear,format=yuv420p[specGlow]`);
       blendLayer('specGlow', x, y, op * 0.55);
     } else {
       graph.push(`[aspec]${chain.join(',')},split[specMain][specFlipSrc]`);
@@ -674,18 +691,17 @@ function buildRenderArgs(plan, opts) {
       const approxChar = size * 0.58;
       let offset = 0;
       const totalApprox = (parts.join(sep).length + sep.length) * approxChar;
+      // Satu drawtext dasar untuk seluruh baris berjalan (dulu satu
+      // per lagu + pemisah, semua dievaluasi tiap frame), ditambah
+      // satu drawtext warna aktif per lagu yang sedang berbunyi.
+      textFilters.push(drawText({ text: parts.join(sep), size, color: title.baseColor || 'white', opacity: op,
+        x: `-${Math.round(totalApprox)}+mod(${tExpr}*${speed},${Math.round(totalApprox)}+W)`, y: y.toFixed(0) }));
       parts.forEach((p, i) => {
         const s = songTitles[i];
         const base = `-${Math.round(totalApprox)}+mod(${tExpr}*${speed},${Math.round(totalApprox)}+W)+${Math.round(offset)}`;
-        textFilters.push(drawText({ text: p, size, color: title.baseColor || 'white', opacity: op, x: base, y: y.toFixed(0),
-          enable: `not(between(${tExpr},${s.start.toFixed(2)},${s.end.toFixed(2)}))` }));
         textFilters.push(drawText({ text: p, size, color: title.activeColor || '0x14c8b8', opacity: op, x: base, y: y.toFixed(0),
           enable: `between(${tExpr},${s.start.toFixed(2)},${s.end.toFixed(2)})` }));
         offset += (p.length + sep.length) * approxChar;
-        if (i < parts.length - 1) {
-          textFilters.push(drawText({ text: '♪', size, color: title.baseColor || 'white', opacity: op,
-            x: `-${Math.round(totalApprox)}+mod(${tExpr}*${speed},${Math.round(totalApprox)}+W)+${Math.round(offset - sep.length * approxChar + approxChar * 1.5)}`, y: y.toFixed(0) }));
-        }
       });
     } else {
       const active = songTitles.map(s => s.title).join(sep);
@@ -733,7 +749,7 @@ function buildRenderArgs(plan, opts) {
     textFilters.push(drawText({ text: STICKER_LABEL[st.sticker] || st.sticker, size: Math.max(13, size * 0.34),
       color: 'white', opacity: op, x: `${Math.round(cx)}-text_w/2`, y: Math.round(cy - size * 0.2).toFixed(0), border: 0 }));
   }
-  const lyrics = Array.isArray(st.lyrics) ? st.lyrics : [];
+  const lyrics = safe ? [] : (Array.isArray(st.lyrics) ? st.lyrics : []);
   if (lyrics.length && !st.hidden?.lirik) {
     const ls = st.lyricStyle || {};
     const size = clamp(num(ls.size, 34), 12, 96);
@@ -805,7 +821,7 @@ function buildRenderArgs(plan, opts) {
       }
     }
   }
-  applyChain(textFilters);
+  if (safe < 2) applyChain(textFilters);
   applyChain(['format=yuv420p']);
   graph.push(`[${cur}]null[vout]`);
 
@@ -816,8 +832,8 @@ function buildRenderArgs(plan, opts) {
   const cbr = plan.output.mode === 'CBR';
   // -/filter_complex membaca graph dari file (pengganti
   // -filter_complex_script yang dihapus di FFmpeg baru, jalan juga di lama).
-  const threads = clamp(Math.round(num(opts.threads, Math.ceil(os.cpus().length / 2))), 1, 16);
-  const encThreads = clamp(Math.round(num(opts.encodeThreads, Math.ceil(os.cpus().length / 2))), 1, 16);
+  const threads = clamp(Math.round(num(opts.threads, Math.max(1, os.cpus().length - 1))), 1, 16);
+  const encThreads = clamp(Math.round(num(opts.encodeThreads, 2)), 1, 16);
   args.push('-filter_complex_threads', String(threads), '-/filter_complex', scriptPath,
     '-map', '[vout]', '-map', '[aout]',
     '-t', D.toFixed(3),
@@ -911,17 +927,31 @@ async function startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx }) {
   }
   // Encoder GPU dicoba dulu; bila gagal di tengah jalan karena GPU,
   // ulangi sekali dengan CPU x264 agar job tidak hilang.
-  const candidates = probe.available.length ? probe.available : [probe.chosen];
+  // Hanya encoder tercepat, lalu CPU. Mencoba GPU yang jauh lebih
+  // lambat sesudah CPU macet hanya membuang waktu watchdog lagi
+  // (bukti pengguna: x264 139fps macet, AMF 37fps ikut macet).
+  const avail = probe.available.length ? probe.available : [probe.chosen];
+  const cpuEnc = avail.find(e => e.id === 'libx264') || { id: 'libx264', label: 'CPU x264', gpu: false };
+  const candidates = [avail[0]];
+  if (avail[0].id !== 'libx264') candidates.push(cpuEnc);
+  // Sesudah semua encoder gagal: graph aman ringan, lalu ultra aman,
+  // selalu CPU. Satu potongan macet tidak pernah menggagalkan job.
+  const attemptSpecs = candidates.map(encoder => ({ encoder, safe: 0 }));
+  if (!plan.settings || !plan.settings._safeMode) {
+    attemptSpecs.push({ encoder: cpuEnc, safe: 1 }, { encoder: cpuEnc, safe: 2 });
+  }
   let lastError = '';
   // Render ke file sebagian dulu, baru pindah ke nama hasil sesudah
   // terbukti utuh: file hasil lama/terkunci tidak menimpa, dan job
   // tidak pernah ditandai selesai tanpa file nyata.
   const partialPath = outputPath + '.partial' + (path.extname(outputPath) || '.mp4');
-  for (let attempt = 0; attempt < candidates.length; attempt++) {
-    const encoder = candidates[attempt];
+  for (let attempt = 0; attempt < attemptSpecs.length; attempt++) {
+    const encoder = attemptSpecs[attempt].encoder;
+    const safeMode = attemptSpecs[attempt].safe;
+    const attemptPlan = safeMode ? { ...plan, settings: { ...(plan.settings || {}), _safeMode: safeMode } } : plan;
     try { fs.unlinkSync(partialPath); } catch { /* belum ada */ }
     let args;
-    try { ({ args } = buildRenderArgs(plan, { outputPath: partialPath, encoder, tmpDir, threads: _ctx && _ctx.threads, encodeThreads: _ctx && _ctx.encodeThreads, pcmAudio: !!(_ctx && _ctx.pcmAudio) })); }
+    try { ({ args } = buildRenderArgs(attemptPlan, { outputPath: partialPath, encoder, tmpDir, threads: _ctx && _ctx.threads, encodeThreads: _ctx && _ctx.encodeThreads, pcmAudio: !!(_ctx && _ctx.pcmAudio) })); }
     catch (e) {
       lastError = 'Rencana render tidak bisa disiapkan. Kurangi efek/transisi atau susun ulang batch, lalu ulangi job ini.';
       logLine(ctx, `BUILD GAGAL job=${jobId} encoder=${encoder.id} detail=${e.message}`);
@@ -929,8 +959,8 @@ async function startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx }) {
     }
     const started = Date.now();
     if (onProgress) onProgress({ jobId, progress: 0, eta: 0, encoder, stage: `Merender dengan ${encoder.label}…` });
-    logLine(ctx, `MULAI job=${jobId} percobaan=${attempt + 1}/${candidates.length} encoder=${encoder.id} durasi=${plan.duration}s segmen=${(plan.segments || []).length}`);
-    const result = await runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration: plan.duration, onProgress, encoder });
+    logLine(ctx, `MULAI job=${jobId} percobaan=${attempt + 1}/${attemptSpecs.length} encoder=${encoder.id} modeAman=${safeMode} durasi=${plan.duration}s segmen=${(plan.segments || []).length}`);
+    const result = await runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration: plan.duration, onProgress, encoder, outputPath: partialPath });
     if (result.ok) {
       let size = 0; try { size = fs.statSync(partialPath).size; } catch { size = 0; }
       if (size > 1024) {
@@ -955,15 +985,17 @@ async function startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx }) {
     // Gagal/macet bukan karena batal: JANGAN gagal total. Ulangi job
     // yang sama otomatis dengan encoder berikutnya sampai CPU x264,
     // tanpa pengguna menekan apa pun.
-    const next = candidates[attempt + 1];
-    if (next) {
-      logLine(ctx, `ULANGI OTOMATIS job=${jobId} ${encoder.id} -> ${next.id}`);
-      if (onProgress) onProgress({ jobId, progress: 0, eta: 0, encoder: next, stage: `Encoder ${encoder.label} gagal, mengulangi otomatis dengan ${next.label}`,
-        note: `Encoder ${encoder.label} gagal, render diulangi otomatis dengan ${next.label}.` });
+    const nextSpec = attemptSpecs[attempt + 1];
+    if (nextSpec) {
+      const next = nextSpec.encoder;
+      logLine(ctx, `ULANGI OTOMATIS job=${jobId} ${encoder.id} modeAman=${safeMode} -> ${next.id} modeAman=${nextSpec.safe}`);
+      if (onProgress) onProgress({ jobId, progress: 0, eta: 0, encoder: next,
+        stage: nextSpec.safe ? `Potongan macet, mengulangi otomatis mode aman ${nextSpec.safe} (graph ringan) dengan CPU` : `Encoder ${encoder.label} gagal, mengulangi otomatis dengan ${next.label}`,
+        note: nextSpec.safe ? 'Potongan diulangi otomatis dengan graph aman ringan.' : `Encoder ${encoder.label} gagal, render diulangi otomatis dengan ${next.label}.` });
     }
   }
   cleanupTmp(tmpDir);
-  return { ok: false, error: lastError || 'Render gagal', encoder: candidates[candidates.length - 1], logPath: ctx.logPath || '', detail: ctx.entries.join('\n') };
+  return { ok: false, error: lastError || 'Render gagal', encoder: cpuEnc, logPath: ctx.logPath || '', detail: ctx.entries.join('\n') };
 }
 
 /* Irisan lagu untuk satu potongan waktu [start, start+dur): lagu yang
@@ -1005,13 +1037,15 @@ function shiftLyrics(lyrics, start, dur) {
    copy video (tanpa encode ulang seluruh video — tahap akhir encode
    ulang itulah biang render lama), audio PCM potongan di-encode AAC
    sekali saat gabung. */
+
+
 async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
   const ctx = { entries: [], logPath: logPath || '' };
   const ai = plan.audioInfo || {};
   logLine(ctx, `JOB job=${jobId} hasil=${outputPath} durasi=${plan.duration}s segmen=${(plan.segments || []).length} lagu=${(plan.songs || []).length}` +
     (ai.filler ? ` audioSegar=${ai.fresh || 0} audioPengisiAcak=${ai.filler} pengisi=${(ai.fillerNames || []).join('|')}` : ''));
   const segs = plan.segments || [];
-  if (segs.length <= 24 && plan.duration <= 75) return startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx: ctx });
+  if (segs.length <= 24 && plan.duration <= 75) return await startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx: ctx });
   // Potongan di disk folder hasil, bukan tmp sistem yang bisa kecil/
   // penuh di tengah render panjang.
   const tmpBase = path.join(path.dirname(outputPath), '.sjrender-tmp');
@@ -1020,7 +1054,7 @@ async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
   try {
     const chunks = []; let curSegs = [], chunkStart = segs[0].start;
     for (const sg of segs) {
-      if (curSegs.length && (curSegs.length >= 12 || sg.end - chunkStart > 30)) { chunks.push({ start: chunkStart, segs: curSegs }); curSegs = []; chunkStart = sg.start; }
+      if (curSegs.length && (curSegs.length >= 8 || sg.end - chunkStart > 20)) { chunks.push({ start: chunkStart, segs: curSegs }); curSegs = []; chunkStart = sg.start; }
       curSegs.push(sg);
     }
     if (curSegs.length) chunks.push({ start: chunkStart, segs: curSegs });
@@ -1029,39 +1063,56 @@ async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
     // Paralel aman: 2 potongan sekaligus hanya bila CPU >= 4 thread
     // dan RAM >= 6 GB (laptop standar/VGA bawaan tetap jalan, thread
     // filter dibagi rata). SJ_RENDER_PARALLEL menimpa untuk uji.
+    // CPU 4 / RAM 7GB (perangkat pengguna) = 1 jalur: 2 jalur berebut
+    // thread dan memori, potongan merangkak sampai watchdog.
     const parallel = clamp(parseInt(process.env.SJ_RENDER_PARALLEL || '', 10) ||
-      ((os.cpus().length >= 8 && os.totalmem() >= 12 * 1024 ** 3) ? 3 :
-       (os.cpus().length >= 4 && os.totalmem() >= 6 * 1024 ** 3) ? 2 : 1), 1, 3);
+      ((os.cpus().length >= 12 && os.totalmem() >= 16 * 1024 ** 3) ? 3 :
+       (os.cpus().length >= 8 && os.totalmem() >= 12 * 1024 ** 3) ? 2 : 1), 1, 3);
     logLine(ctx, `POTONGAN job=${jobId} jumlah=${chunks.length} paralel=${parallel} cpu=${os.cpus().length} ramGB=${Math.round(os.totalmem() / 1024 ** 3)} satuEncodePerPotongan=ya gabung=stream-copy`);
     const titleSongs = titleSongsOf(plan.songs);
     let nextChunk = 0, chunkError = null, chunkEncoder = null;
+    // Satu potongan gagal/macet sesudah mode aman: pecah dua, render
+    // separuh-separuh, gabung tetap urut. Job tidak gagal total.
+    const renderPiece = async (ci, pieceSegs, pieceStart, depth, suffix) => {
+      const chunkDur = pieceSegs[pieceSegs.length - 1].end - pieceStart;
+      const st = JSON.parse(JSON.stringify(plan.settings || {}));
+      st.lyrics = shiftLyrics(st.lyrics, pieceStart, chunkDur);
+      const sub = { duration: chunkDur, title: plan.title, output: { ...plan.output },
+        timeOffset: pieceStart, titleSongs,
+        segments: pieceSegs.map(sg => ({ ...sg, start: sg.start - pieceStart, end: sg.end - pieceStart })),
+        songs: songSlices(plan.songs, pieceStart, chunkDur),
+        beats: (plan.beats || []).filter(t => t >= pieceStart && t < pieceStart + chunkDur).map(t => t - pieceStart),
+        jedugBeats: (plan.jedugBeats || []).filter(jb => jb.t >= pieceStart && jb.t < pieceStart + chunkDur).map(jb => ({ t: jb.t - pieceStart, s: jb.s })),
+        settings: st };
+      const chunkPath = path.join(tmpDir, `chunk${ci}${suffix}.mkv`);
+      const r = await startRenderOnce({ jobId: `${jobId}-c${ci}${suffix}`, plan: sub, outputPath: chunkPath,
+        _ctx: { ...ctx, pcmAudio: true, threads: Math.max(1, Math.floor(os.cpus().length / parallel) - 1), encodeThreads: Math.max(1, Math.min(2, Math.floor(os.cpus().length / parallel / 2))) },
+        onProgress: onProgress ? (p) => {
+          chunkProgress[ci] = Math.max(chunkProgress[ci], Math.min(0.99, p.progress || 0));
+          const done = chunkProgress.reduce((a, b) => a + b, 0) / chunks.length;
+          onProgress({ ...p, jobId, stage: p.note ? p.stage : `Merender potongan ${ci + 1}/${chunks.length}${depth ? ' (dipecah lebih kecil)' : ''} — spectrum/teks langsung di potongan`,
+            progress: done * 0.97 });
+        } : null });
+      if (r.ok) { chunkEncoder = r.encoder || chunkEncoder; return [chunkPath]; }
+      if (r.cancelled) { chunkError = r; return null; }
+      if (pieceSegs.length > 1 && depth < 4) {
+        const half = Math.ceil(pieceSegs.length / 2);
+        logLine(ctx, `POTONGAN DIPECAH job=${jobId}-c${ci}${suffix} segmen=${pieceSegs.length} -> ${half}+${pieceSegs.length - half} sebab=${r.error}`);
+        const a = await renderPiece(ci, pieceSegs.slice(0, half), pieceStart, depth + 1, suffix + 'a');
+        if (!a) return null;
+        const b = await renderPiece(ci, pieceSegs.slice(half), pieceSegs[half].start, depth + 1, suffix + 'b');
+        if (!b) return null;
+        return [...a, ...b];
+      }
+      chunkError = r; return null;
+    };
     const runChunk = async () => {
       while (nextChunk < chunks.length && !chunkError) {
         const ci = nextChunk++;
-        const ch = chunks[ci];
-        const chunkDur = ch.segs[ch.segs.length - 1].end - ch.start;
-        const st = JSON.parse(JSON.stringify(plan.settings || {}));
-        st.lyrics = shiftLyrics(st.lyrics, ch.start, chunkDur);
-        const sub = { duration: chunkDur, title: plan.title, output: { ...plan.output },
-          timeOffset: ch.start, titleSongs,
-          segments: ch.segs.map(sg => ({ ...sg, start: sg.start - ch.start, end: sg.end - ch.start })),
-          songs: songSlices(plan.songs, ch.start, chunkDur),
-          beats: (plan.beats || []).filter(t => t >= ch.start && t < ch.start + chunkDur).map(t => t - ch.start),
-          jedugBeats: (plan.jedugBeats || []).filter(jb => jb.t >= ch.start && jb.t < ch.start + chunkDur).map(jb => ({ t: jb.t - ch.start, s: jb.s })),
-          settings: st };
-        const chunkPath = path.join(tmpDir, `chunk${ci}.mkv`);
-        const r = await startRenderOnce({ jobId: `${jobId}-c${ci}`, plan: sub, outputPath: chunkPath,
-          _ctx: { ...ctx, pcmAudio: true, threads: Math.max(1, Math.floor(os.cpus().length / parallel / 2)) || 1, encodeThreads: Math.max(1, Math.ceil(os.cpus().length / parallel / 2)) },
-          onProgress: onProgress ? (p) => {
-            chunkProgress[ci] = Math.max(chunkProgress[ci], p.progress || 0);
-            const done = chunkProgress.reduce((a, b) => a + b, 0) / chunks.length;
-            onProgress({ ...p, jobId, stage: p.note ? p.stage : `Merender potongan ${ci + 1}/${chunks.length}${parallel > 1 ? ` (${parallel} jalur)` : ''} — spectrum/teks langsung di potongan`,
-              progress: done * 0.97 });
-          } : null });
-        if (!r.ok) { chunkError = r; return; }
-        chunkEncoder = r.encoder || chunkEncoder;
+        const files = await renderPiece(ci, chunks[ci].segs, chunks[ci].start, 0, '');
+        if (!files) return;
         chunkProgress[ci] = 1;
-        chunkFiles[ci] = chunkPath;
+        chunkFiles[ci] = files;
       }
     };
     const chunkT0 = Date.now();
@@ -1071,7 +1122,7 @@ async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
     if (onProgress) onProgress({ jobId, progress: 0.97, eta: 0, encoder: chunkEncoder,
       stage: 'Menggabung potongan tanpa encode ulang video…' });
     const listPath = path.join(tmpDir, 'list.txt');
-    fs.writeFileSync(listPath, chunkFiles.map(f => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
+    fs.writeFileSync(listPath, chunkFiles.flat().map(f => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
     const partialPath = outputPath + '.partial.mp4';
     try { fs.unlinkSync(partialPath); } catch { /* belum ada */ }
     const joinT0 = Date.now();
@@ -1116,7 +1167,7 @@ async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
 function cleanupTmp(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* abaikan */ }
 }
-function runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration, onProgress, encoder }) {
+function runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration, onProgress, encoder, outputPath }) {
   return new Promise((resolve) => {
     const child = spawn(ffmpeg, args, { cwd: tmpDir, windowsHide: true });
     const state = { child, cancelled: false, watchdog: false, paused: false, lastProgressAt: Date.now(), progress: 0, lastOutTime: -1, lastFrame: -1 };
@@ -1140,6 +1191,10 @@ function runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration, onProgress, encoder 
         const line = buf.slice(0, idx).trim(); buf = buf.slice(idx + 1);
         const kv = /^([a-z_]+)=(.+)$/.exec(line);
         if (kv) prog[kv[1]] = kv[2];
+        if (kv && kv[1] === 'frame') {
+          const f = parseInt(kv[2], 10) || 0;
+          if (f > state.lastFrame) { state.lastFrame = f; state.lastProgressAt = Date.now(); }
+        }
         const m = /^out_time_ms=(\d+)/.exec(line);
         if (m) {
           const t = parseInt(m[1], 10) / 1e6;
@@ -1182,8 +1237,22 @@ function runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration, onProgress, encoder 
         bitrateKbps: parseFloat(String(prog.bitrate || '').replace('kbits/s', '')) || 0,
         speed: isFinite(ffSpeed) && ffSpeed > 0 ? ffSpeed : (elapsed > 0 ? Math.max(0, state.lastOutTime) / elapsed : 0) });
     }, 500);
+    // Watchdog jujur: hidup bila progress frame maju ATAU file output
+    // bertumbuh. Parser progress yang tidak membaca tidak boleh
+    // membunuh render yang masih bekerja. Batas 150 detik tanpa
+    // tanda hidup apa pun (SJ_WATCHDOG_MS untuk uji).
+    const watchdogMs = clamp(parseInt(process.env.SJ_WATCHDOG_MS || '', 10) || 150000, 3000, 600000);
+    let lastFileSize = -1;
     const watchdogTimer = setInterval(() => {
-      if (!state.paused && Date.now() - state.lastProgressAt > 240000) {
+      if (state.paused || state.cancelled) return;
+      if (outputPath) {
+        try {
+          const sz = fs.statSync(outputPath).size;
+          if (sz > lastFileSize && lastFileSize >= 0) state.lastProgressAt = Date.now();
+          if (sz !== lastFileSize) lastFileSize = sz;
+        } catch { /* file belum terbentuk */ }
+      }
+      if (Date.now() - state.lastProgressAt > watchdogMs) {
         state.watchdog = true;
         killTree(child.pid);
       }
@@ -1197,7 +1266,7 @@ function runFfmpeg({ jobId, ffmpeg, args, tmpDir, duration, onProgress, encoder 
       clearInterval(watchdogTimer); clearInterval(heartbeatTimer); activeJobs.delete(jobId);
       if (state.cancelled) return resolve({ ok: false, cancelled: true, error: 'Dibatalkan pengguna' });
       if (state.watchdog) return resolve({ ok: false, watchdog: true, stderrTail,
-        error: 'Render macet: tidak ada kemajuan frame selama 4 menit pada encoder ini.' });
+        error: 'Render macet: tidak ada kemajuan frame dan file hasil tidak bertumbuh pada encoder ini, diulangi otomatis mode aman.' });
       if (code === 0) return resolve({ ok: true, stderrTail });
       resolve({ ok: false, error: classifyError(stderrTail, code), stderrTail, code });
     });

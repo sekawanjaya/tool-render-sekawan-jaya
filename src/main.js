@@ -1,4 +1,4 @@
-// Tool Render Sekawan Jaya v1.4.2 — Electron shell (sumber bersih).
+// Tool Render Sekawan Jaya v1.4.3 — Electron shell (sumber bersih).
 // Render FFmpeg/GPU lewat src/ffmpeg-render.js, bukan canvas realtime.
 // Renderer: src/app (vanilla JS). Data pengguna + lisensi di
 // %APPDATA%\tool-render-sekawan-jaya, tidak disentuh update.
@@ -376,7 +376,7 @@ function serveFile(file, request) {
 function createWindow() {
   const win = new BrowserWindow({
     width: 1440, height: 900, minWidth: 1024, minHeight: 640,
-    backgroundColor: '#0b0e13', title: 'Tool Render Sekawan Jaya v1.4.2',
+    backgroundColor: '#0b0e13', title: 'Tool Render Sekawan Jaya v1.4.3',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
   });
   win.setMenuBarVisibility(false);
