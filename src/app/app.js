@@ -1,5 +1,5 @@
 'use strict';
-/* Tool Render Sekawan Jaya v1.4.1 — sumber bersih.
+/* Tool Render Sekawan Jaya v1.4.2 — sumber bersih.
    Aturan inti: mulai bersih (batch tidak dimuat dari sesi lama),
    preview hanya bahan folder lokal sesi ini, klip menutup durasi
    audio penuh tanpa jeda, satu state untuk preview dan render. */
@@ -110,15 +110,15 @@ const MENUS = [
 function defaultBatchSettings() {
   return {
     effect: 'none', effectStrength: 50, effectOpacity: 100,
-    overlay: 'none', overlayMode: 'manual', overlayStrength: 35, overlayOpacity: 100, overlayX: 50, overlayY: 50, overlaySize: 100,
+    overlay: 'none', overlayMode: 'auto', overlayStrength: 35, overlayOpacity: 100, overlayX: 50, overlayY: 50, overlaySize: 100,
     filter: 'none', filterStrength: 60, sticker: 'none', stickerX: 82, stickerY: 16, stickerSize: 90, stickerOpacity: 100,
     spectrum: 'bars', spectrumX: 50, spectrumY: 84, spectrumSize: 70, spectrumLine: 'bawah', spectrumOpacity: 100,
     spectrumW: 43, spectrumH: 16, spectrumBars: 48, spectrumThick: 70, spectrumGap: 2,
     spectrumColor1: '#14c8b8', spectrumColor2: '#0ea5e9', spectrumColor3: '#f5b83d', spectrumGlow: 8,
     spectrumBeat: true, spectrumBeatStrength: 60,
     particles: 'none', particlesX: 50, particlesY: 50, particlesSize: 100, particlesOpacity: 70,
-    effectMode: 'multi', effectSet: ['jedug'], effectAutoSet: [],
-    particles1: { mode:'multi', set:['debu'], type:'debu', count:60, size:100, speed:100, opacity:70, color:'#ffd98a', x:50, y:50 },
+    effectMode: 'auto', effectSet: ['jedug'], effectAutoSet: [],
+    particles1: { mode:'auto', set:['debu'], type:'debu', count:60, size:100, speed:100, opacity:70, color:'#ffd98a', x:50, y:50 },
     particles2: { mode:'auto', set:['bintang'], type:'none', count:40, size:80, speed:70, opacity:55, color:'#7dd3fc', x:50, y:50 },
     // Judul Lagu dan Branding Text adalah dua hal terpisah.
     title: { enabled: true, mode: 'walking', x: 50, y: 6, size: 30, speed: 90,
@@ -176,7 +176,7 @@ function saveProjects(list) {
 function serializeBatch(b) {
   const a = b.analysis || {};
   return { ...b,
-    analysis: { beats: a.beats || [], onsets: a.onsets || [], phrases: a.phrases || [],
+    analysis: { hop: a.hop || 0.02, beats: a.beats || [], beatStrengths: a.beatStrengths || [], jedugBeats: a.jedugBeats || [], onsets: a.onsets || [], phrases: a.phrases || [],
       bpm: a.bpm || 0, duration: a.duration || b.duration, songBoundaries: a.songBoundaries || [],
       envelope: a.envelope ? [...a.envelope].map(v => Math.round(v * 1000) / 1000) : [] },
     segments: b.segments.map(seg => { const { file, ...rest } = seg; return { ...rest, filePath: file.path }; }) };
@@ -261,7 +261,7 @@ async function copyText(text, okMsg) {
   toast(ok ? okMsg : 'Salin gagal. Blok teks detail lalu tekan Ctrl+C.', !ok, 8000);
 }
 function jobErrorDetail(job) {
-  return ['Tool Render Sekawan Jaya v1.4.1 — Detail Error Render',
+  return ['Tool Render Sekawan Jaya v1.4.2 — Detail Error Render',
     `Job: ${job.name || '-'}`, `Proyek: ${job.projectName || '-'}`,
     `Status: ${job.status || '-'}`, `Sebab: ${job.message || '-'}`,
     `Output: ${job.outputPath || '-'}`, `Encoder: ${job.encoder || '-'}`,
@@ -341,59 +341,86 @@ async function probeDurations(files) {
 const analysisCache = new Map();
 async function analyzeAudio(file) {
   if (analysisCache.has(file.path)) return analysisCache.get(file.path);
-  const fallback = { envelope: new Float32Array(0), beats: [], onsets: [], phrases: [], bpm: 0, duration: file.duration || 0 };
+  const fallback = { envelope: new Float32Array(0), hop: 0.02, beats: [], beatStrengths: [], jedugBeats: [], onsets: [], phrases: [], bpm: 0, duration: file.duration || 0 };
   try {
     const buf = await (await fetch(fileUrl(file.path))).arrayBuffer();
     const ctx = new OfflineAudioContext(1, 44100, 44100);
     const audio = await ctx.decodeAudioData(buf);
     const ch = audio.getChannelData(0);
-    const hop = Math.floor(audio.sampleRate * 0.1);
+    // Hop 20ms (dulu 100ms): titik beat/jedug tidak lagi meleset
+    // sampai 0,1 detik dari kick sebenarnya.
+    const hopSec = 0.02, hop = Math.floor(audio.sampleRate * hopSec);
     const frames = Math.floor(ch.length / hop);
     const env = new Float32Array(frames);
     for (let i = 0; i < frames; i++) {
       let sum = 0; const off = i * hop;
-      for (let j = 0; j < hop; j += 8) sum += Math.abs(ch[off + j]);
-      env[i] = sum / (hop / 8);
+      for (let j = 0; j < hop; j += 4) sum += Math.abs(ch[off + j]);
+      env[i] = sum / (hop / 4);
     }
-    const max = Math.max(...env, 0.001);
-    for (let i = 0; i < frames; i++) env[i] /= max;
-    const beats = [];
-    for (let i = 2; i < frames - 2; i++) {
-      if (env[i] > 0.55 && env[i] >= env[i - 1] && env[i] > env[i + 1] && env[i] - env[i - 2] > 0.12) {
-        if (!beats.length || i * 0.1 - beats[beats.length - 1] > 0.28) beats.push(i * 0.1);
+    const sorted = [...env].sort((a, b) => a - b);
+    const p98 = sorted[Math.floor(sorted.length * 0.98)] || 0.001;
+    for (let i = 0; i < frames; i++) env[i] = Math.min(1.2, env[i] / Math.max(p98, 0.001));
+    // Beat = puncak energi sesudah lonjakan (serangan kick), dengan
+    // kekuatan 0..1 dari tinggi puncak + besar lonjakan.
+    const beats = [], beatStrengths = [];
+    for (let i = 3; i < frames - 3; i++) {
+      const rise = env[i] - env[i - 3];
+      if (env[i] > 0.5 && env[i] >= env[i - 1] && env[i] > env[i + 1] && rise > 0.1) {
+        const t = i * hopSec, str = clamp(0.45 * env[i] + 1.6 * rise, 0, 1);
+        if (!beats.length || t - beats[beats.length - 1] > 0.24) { beats.push(t); beatStrengths.push(str); }
+        else if (str > beatStrengths[beatStrengths.length - 1]) { beats[beats.length - 1] = t; beatStrengths[beatStrengths.length - 1] = str; }
       }
     }
     let bpm = 0;
     if (beats.length > 4) { const gaps = beats.slice(1).map((b, i) => b - beats[i]).sort((a, b) => a - b); bpm = Math.round(60 / gaps[Math.floor(gaps.length / 2)]); }
-    // Onset: lonjakan energi mendadak (serangan nada/ketukan baru).
+    // Jedug HANYA di kick/onset kuat: beat berkekuatan tinggi, jarak
+    // minimum mengikuti tempo, bukan tiap beat berkala asal.
+    const jedugBeats = [];
+    beats.forEach((t, i) => {
+      if (beatStrengths[i] < 0.55) return;
+      const last = jedugBeats[jedugBeats.length - 1];
+      if (last && t - last.t < 0.26) { if (beatStrengths[i] > last.s) { last.t = t; last.s = beatStrengths[i]; } return; }
+      jedugBeats.push({ t, s: Math.round(beatStrengths[i] * 100) / 100 });
+    });
     const onsets = [];
-    for (let i = 2; i < frames - 1; i++) {
-      const rise = env[i] - env[i - 2];
-      if (rise > 0.14 && env[i] > 0.3 && rise >= (env[i + 1] - env[i - 1])) {
-        if (!onsets.length || i * 0.1 - onsets[onsets.length - 1] > 0.22) onsets.push(i * 0.1);
+    for (let i = 3; i < frames - 2; i++) {
+      const rise = env[i] - env[i - 3];
+      if (rise > 0.13 && env[i] > 0.3) {
+        const t = i * hopSec;
+        if (!onsets.length || t - onsets[onsets.length - 1] > 0.2) onsets.push(t);
       }
     }
-    // Frasa: lembah energi sesudah bagian kuat (jeda napas lagu),
-    // ditambah penanda tiap 8 beat agar frasa tidak terlalu panjang.
-    const phrases = [];
-    for (let i = 6; i < frames - 6; i++) {
-      const before = Math.max(...env.slice(i - 6, i));
-      const after = Math.max(...env.slice(i, i + 6));
-      if (env[i] < 0.32 && before > 0.55 && after > 0.45 && env[i] <= env[i - 1] && env[i] <= env[i + 1]) {
-        if (!phrases.length || i * 0.1 - phrases[phrases.length - 1] > 2.5) phrases.push(i * 0.1);
+    const phrases = [], W = Math.round(0.6 / hopSec);
+    for (let i = W; i < frames - W; i += 5) {
+      let before = 0, after = 0;
+      for (let j = i - W; j < i; j++) before = Math.max(before, env[j]);
+      for (let j = i; j < i + W; j++) after = Math.max(after, env[j]);
+      if (env[i] < 0.32 && before > 0.55 && after > 0.45) {
+        const t = i * hopSec;
+        if (!phrases.length || t - phrases[phrases.length - 1] > 2.5) phrases.push(t);
       }
     }
     beats.forEach((bt, i) => { if (i > 0 && i % 8 === 0 && !phrases.some(ph => Math.abs(ph - bt) < 1.5)) phrases.push(bt); });
     phrases.sort((a, b) => a - b);
-    const out = { envelope: env, beats, onsets, phrases, bpm, duration: audio.duration };
+    const out = { envelope: env, hop: hopSec, beats, beatStrengths, jedugBeats, onsets, phrases, bpm, duration: audio.duration };
     analysisCache.set(file.path, out);
     return out;
   } catch { analysisCache.set(file.path, fallback); return fallback; }
 }
 const energyAt = (analysis, t) => {
   if (!analysis || !analysis.envelope.length) return 0.5;
-  return analysis.envelope[clamp(Math.floor(t / 0.1), 0, analysis.envelope.length - 1)] || 0;
+  return analysis.envelope[clamp(Math.floor(t / (analysis.hop || 0.1)), 0, analysis.envelope.length - 1)] || 0;
 };
+/* Denyut jedug: naik tepat di kick kuat, turun halus ~0,25 detik.
+   Di bagian tenang/vokal tanpa kick kuat nilainya 0. */
+function jedugPulse(analysis, t) {
+  const list = (analysis && analysis.jedugBeats) || [];
+  let lo = 0, hi = list.length - 1, found = null;
+  while (lo <= hi) { const mid = (lo + hi) >> 1; if (list[mid].t <= t) { found = list[mid]; lo = mid + 1; } else hi = mid - 1; }
+  if (!found) return 0;
+  const dt = t - found.t;
+  return dt < 0.4 ? found.s * Math.exp(-dt / 0.09) : 0;
+}
 
 /* ================= Susun batch =================
    Bahan dibagi per batch tanpa pengembalian, urutan dalam batch diacak
@@ -418,19 +445,21 @@ async function analyzeSongs(songs) {
   for (const song of songs) parts.push(await analyzeAudio(song));
   const totalFrames = parts.reduce((n, a) => n + a.envelope.length, 0);
   const envelope = new Float32Array(Math.max(1, totalFrames));
-  const beats = [], onsets = [], phrases = [];
+  const beats = [], onsets = [], phrases = [], jedugBeats = [], beatStrengths = [];
   let acc = 0, frameOff = 0;
   songs.forEach((song, i) => {
     const a = parts[i];
     envelope.set(a.envelope, frameOff);
     frameOff += a.envelope.length;
     for (const bt of a.beats || []) beats.push(acc + bt);
+    for (const bs of a.beatStrengths || []) beatStrengths.push(bs);
+    for (const jb of a.jedugBeats || []) jedugBeats.push({ t: acc + jb.t, s: jb.s });
     for (const o of a.onsets || []) onsets.push(acc + o);
     for (const ph of a.phrases || []) phrases.push(acc + ph);
     acc += song.duration || a.duration || 0;
     if (i < songs.length - 1) phrases.push(acc); // batas lagu = batas frasa
   });
-  return { envelope, beats, onsets, phrases, bpm: parts[0] ? parts[0].bpm : 0,
+  return { envelope, hop: (parts[0] && parts[0].hop) || 0.02, beats, beatStrengths, jedugBeats, onsets, phrases, bpm: parts[0] ? parts[0].bpm : 0,
     duration: acc, songBoundaries: songs.slice(0, -1).reduce((arr, s2) => [...arr, (arr[arr.length - 1] || 0) + (s2.duration || 0)], []) };
 }
 
@@ -443,30 +472,30 @@ const AUTO_STYLES = {
     particles: 'none', spectrum: 'bars', spectrumLine: 'bawah', spectrumBeatStrength: 45,
     spectrumColor1: '#e8dcc0', spectrumColor2: '#c9a86a', spectrumColor3: '#8a6d3b', sticker: 'none',
     titleMode: 'walking', titleActive: '#e8dcc0', brandingMode: 'diam', beatFlash: 35 },
-  beatkuat: { label: 'Beat Kuat', clipFactor: 0.68, zoom: 0.20, pan: 0.08, transition: 'fade', transitionDur: 0.35, transPool: ['whip', 'glitch', 'zoom', 'split', 'fade'],
+  beatkuat: { label: 'Beat Kuat', clipFactor: 0.68, zoom: 0.20, pan: 0.08, transition: 'fade', transitionDur: 0.35, transPool: ['zoom', 'whip', 'fade', 'blur', 'geser'],
     effect: 'jedug', effectStrength: 80, overlay: 'vignette', overlayStrength: 45, filter: 'vivid', filterStrength: 65,
     particles: 'none', spectrum: 'bars', spectrumLine: 'center', spectrumBeatStrength: 90,
-    spectrumColor1: '#14c8b8', spectrumColor2: '#0ea5e9', spectrumColor3: '#f43f5e', sticker: 'subscribe',
+    spectrumColor1: '#14c8b8', spectrumColor2: '#0ea5e9', spectrumColor3: '#f43f5e', sticker: 'none',
     titleMode: 'walking', titleActive: '#14c8b8', brandingMode: 'walking', beatFlash: 90 },
   lembut: { label: 'Lembut', clipFactor: 1.45, zoom: 0.06, pan: 0.03, transition: 'blur', transitionDur: 1.4, transPool: ['blur', 'fade', 'lightleak'],
     effect: 'none', effectStrength: 30, overlay: 'lightleak', overlayStrength: 35, filter: 'kulit', filterStrength: 55,
     particles: 'debu', spectrum: 'gelombang', spectrumLine: 'bawah', spectrumBeatStrength: 30,
     spectrumColor1: '#fcd9b8', spectrumColor2: '#f9a8d4', spectrumColor3: '#fde68a', sticker: 'none',
     titleMode: 'walking', titleActive: '#f9a8d4', brandingMode: 'memudar', beatFlash: 20 },
-  colorful: { label: 'Colorful', clipFactor: 0.9, zoom: 0.14, pan: 0.06, transition: 'fade', transitionDur: 0.55, transPool: ['split', 'whip', 'glitch', 'zoom', 'lightleak'],
+  colorful: { label: 'Colorful', clipFactor: 0.9, zoom: 0.14, pan: 0.06, transition: 'fade', transitionDur: 0.55, transPool: ['zoom', 'whip', 'lightleak', 'fade', 'geser'],
     effect: 'colorful', effectStrength: 70, overlay: 'warna', overlayStrength: 30, filter: 'vivid', filterStrength: 80,
     particles: 'debu', spectrum: 'bars', spectrumLine: 'cermin', spectrumBeatStrength: 70,
-    spectrumColor1: '#f43f5e', spectrumColor2: '#f59e0b', spectrumColor3: '#22c55e', sticker: 'like',
+    spectrumColor1: '#f43f5e', spectrumColor2: '#f59e0b', spectrumColor3: '#22c55e', sticker: 'none',
     titleMode: 'walking', titleActive: '#f59e0b', brandingMode: 'walking', beatFlash: 60 },
-  rave: { label: 'Rave', clipFactor: 0.52, zoom: 0.26, pan: 0.10, transition: 'fade', transitionDur: 0.22, transPool: ['glitch', 'whip', 'rotasi', 'split', 'zoom'],
+  rave: { label: 'Rave', clipFactor: 0.52, zoom: 0.26, pan: 0.10, transition: 'fade', transitionDur: 0.22, transPool: ['zoom', 'whip', 'geser', 'fade', 'blur'],
     effect: 'glitch', effectStrength: 85, overlay: 'grain', overlayStrength: 40, filter: 'neon', filterStrength: 85,
     particles: 'api', spectrum: 'lingkaran', spectrumLine: 'center', spectrumBeatStrength: 100,
-    spectrumColor1: '#e879f9', spectrumColor2: '#22d3ee', spectrumColor3: '#a3e635', sticker: 'equalizer',
+    spectrumColor1: '#e879f9', spectrumColor2: '#22d3ee', spectrumColor3: '#a3e635', sticker: 'none',
     titleMode: 'walking', titleActive: '#e879f9', brandingMode: 'walking', beatFlash: 100 },
-  blues: { label: 'Blues Tenang', clipFactor: 1.55, zoom: 0.05, pan: 0.025, transition: 'fade', transitionDur: 1.3, transPool: ['fade', 'blur', 'lightleak', 'rotasi'],
+  blues: { label: 'Blues Tenang', clipFactor: 1.55, zoom: 0.05, pan: 0.025, transition: 'fade', transitionDur: 1.3, transPool: ['fade', 'blur', 'lightleak', 'zoom'],
     effect: 'spotlight', effectStrength: 45, overlay: 'vignette', overlayStrength: 65, filter: 'hangat', filterStrength: 60,
     particles: 'debu', spectrum: 'bars', spectrumLine: 'bawah', spectrumBeatStrength: 35,
-    spectrumColor1: '#d6b48a', spectrumColor2: '#b08968', spectrumColor3: '#7c5a36', sticker: 'vinyl',
+    spectrumColor1: '#d6b48a', spectrumColor2: '#b08968', spectrumColor3: '#7c5a36', sticker: 'none',
     titleMode: 'walking', titleActive: '#d6b48a', brandingMode: 'diam', beatFlash: 25 },
 };
 function applyAutoStyle(settings, styleKey, ov = {}) {
@@ -486,7 +515,7 @@ function applyAutoStyle(settings, styleKey, ov = {}) {
   settings.spectrumBeat = true;
   settings.spectrumBeatStrength = g.spectrumBeatStrength;
   settings.spectrumColor1 = g.spectrumColor1; settings.spectrumColor2 = g.spectrumColor2; settings.spectrumColor3 = g.spectrumColor3;
-  settings.sticker = ov.ovSticker && ov.ovSticker !== 'gaya' ? ov.ovSticker : g.sticker;
+  settings.sticker = ov.ovSticker && ov.ovSticker !== 'gaya' ? ov.ovSticker : 'none'; // stiker opsional, ditambah sendiri pengguna
   settings.title.enabled = ov.ovTitle === 'sembunyi' ? false : true;
   settings.title.mode = ov.ovTitle === 'diam' ? 'diam' : g.titleMode;
   settings.title.activeColor = g.titleActive;
@@ -831,28 +860,34 @@ function autoCutSegments(visuals, duration, cfg, seed, analysis, mk, r) {
     const margin = file.kind === 'video' && fd > winLen + 1 ? 0.5 : 0;
     const winStart = file.kind === 'video' && fd > winLen
       ? margin + r() * Math.max(0, fd - winLen - margin * 2) : 0;
-    const rate0 = e >= 0.42 && segments.length % 2 === 0 ? 0.55 + (1 - e) * 0.45 : e >= 0.42 ? 1.15 : 1;
+    const rate0 = e >= 0.42 && segments.length % 2 === 0 ? 0.78 + (1 - e) * 0.18 : e >= 0.42 ? 1.07 : 1;
     const maxStart = Math.max(0, winLen - len * rate0);
     const srcStart = file.kind === 'video' ? winStart + (maxStart > 0.2 ? r() * maxStart : 0) : 0;
     dir = -dir;
-    // Auto zoom in transisi: masuk zoom in cepat lalu melambat ke
-    // puncak, keluar zoom out di akhir klip. Beat kuat zoom lebih besar.
-    const zoomAmt = Math.max(0.16, g.zoom * (0.9 + e * 1.5));
+    // Gerakan MENYAMBUNG antar klip: zoom akhir klip sebelumnya =
+    // zoom awal klip ini, pan berlanjut dari posisi terakhir, jadi
+    // tidak ada lompatan skala/posisi di titik potong.
+    const prev = segments[segments.length - 1];
+    const zoomAmt = Math.max(0.10, g.zoom * (0.8 + e * 1.1));
     const seg = mk(file, t, end, { srcStart });
-    seg.zoomFrom = 1.02;
-    seg.zoomPeak = 1.02 + zoomAmt;
-    seg.zoomTo = 1.05 + zoomAmt * 0.25; // zoom out saat keluar
-    // Arah gerakan menyambung antar klip, berbalik tiap beberapa klip
-    // sebagai ganti sudut adegan pendek.
-    seg.panX = (Math.floor(segments.length / 3) % 2 ? 1 : -1) * g.pan * (0.5 + r() * 0.8);
+    seg.zoomFrom = prev ? prev.zoomTo : 1.03;
+    // Zoom tidak pernah di-reset mendadak: bila sudah tinggi, klip ini
+    // zoom out halus kembali, tetap menyambung dari klip sebelumnya.
+    const amt = seg.zoomFrom > 1.16 ? -Math.min(0.08, zoomAmt * 0.5) : zoomAmt;
+    seg.zoomPeak = seg.zoomFrom + amt;
+    seg.zoomTo = seg.zoomFrom + amt * 0.45;
+    const panDir = Math.floor(segments.length / 3) % 2 ? 1 : -1;
+    seg.panFrom = prev ? prev.panTo : 0;
+    seg.panTo = Math.max(-0.09, Math.min(0.09, seg.panFrom + panDir * g.pan * (0.5 + r() * 0.8)));
+    seg.panX = seg.panTo - seg.panFrom;
     // Speed ramp: bagian kuat zoom cepat di awal lalu melambat,
     // bagian tenang zoom perlahan makin cepat.
-    seg.rampExp = 0.45; // zoom in cepat di awal, melambat ke puncak
+    seg.rampExp = 0.65; // zoom in halus melambat ke puncak
     // Slowmotion mengikuti beat: klip di bagian kuat diputar lambat
     // (0,55-0,75x) bergantian dengan klip normal/cepat sebagai speed
     // ramp antar klip, tanpa jeda diam.
     seg.slowmo = e >= 0.42 && segments.length % 2 === 0;
-    seg.rate = seg.slowmo ? 0.55 + (1 - e) * 0.45 : e >= 0.42 ? 1.15 : 1;
+    seg.rate = seg.slowmo ? 0.78 + (1 - e) * 0.18 : e >= 0.42 ? 1.07 : 1;
     seg.energy = e;
     // Transisi masuk klip ini: overlap sesuai energi & gaya, tanpa hitam
     // kecuali pengguna sendiri memilih Fade Hitam di panel.
@@ -863,15 +898,17 @@ function autoCutSegments(visuals, duration, cfg, seed, analysis, mk, r) {
       const calm = pool.filter(x => ['fade', 'blur', 'lightleak'].includes(x));
       const choices = (e >= 0.55 && strong.length ? strong : calm.length ? calm : pool)
         .filter(x => x !== (segments[segments.length - 1] || {}).transIn);
-      seg.transIn = (e >= 0.65 && pool.includes('zoom') && r() < 0.55) ? 'zoom' : (choices[Math.floor(r() * choices.length)] || pool[0]);
+      seg.transIn = (e >= 0.65 && pool.includes('zoom') && r() < 0.6) ? 'zoom'
+        : r() < 0.45 ? 'fade' : (choices[Math.floor(r() * choices.length)] || pool[0]);
     }
-    seg.transDur = clamp(g.transitionDur * (1.15 - e * 0.6), 0.08, Math.min(1.6, len / 2.5));
+    seg.transDur = clamp(g.transitionDur * (1.35 - e * 0.45), 0.32, Math.min(1.8, len / 2)); // overlap cukup panjang = mulus
     seg.srcWindow = [winStart, winStart + winLen];
     seg.srcDur = fd;
     // Beat flash dipasang di titik transisi ke footage lain saat beat
     // di titik potong itu kuat.
-    seg.flash = segments.length > 0 && energyAt(analysis, t) >= 0.34;
-    seg.flashStrength = clamp(energyAt(analysis, t), 0, 1);
+    const nearJedug = ((analysis && analysis.jedugBeats) || []).find(jb => Math.abs(jb.t - t) < 0.12);
+    seg.flash = segments.length > 0 && !!nearJedug;
+    seg.flashStrength = nearJedug ? nearJedug.s : 0;
     segments.push(seg);
     t = end;
   }
@@ -1115,13 +1152,14 @@ function drawFrame(t) {
       ? seg.zoomFrom + (seg.zoomPeak - seg.zoomFrom) * Math.pow(segT / 0.7, seg.rampExp || 0.45)
       : seg.zoomPeak + (seg.zoomTo - seg.zoomPeak) * ((segT - 0.7) / 0.3))
     : seg.zoomFrom + (seg.zoomTo - seg.zoomFrom) * Math.pow(segT, seg.rampExp || 1);
-  const beatPulse = st.spectrumBeat ? energyAt(b.analysis, t) * st.spectrumBeatStrength / 100 * 0.03 : 0;
+  const beatPulse = st.spectrumBeat ? jedugPulse(b.analysis, t) * st.spectrumBeatStrength / 100 * 0.035 : 0;
   ctx.save();
   const adj = st.adjust;
   ctx.filter = [FILTERS[st.filter] || '', `brightness(${1 + adj.cerah / 100}) contrast(${1 + adj.kontras / 100}) saturate(${1 + adj.saturasi / 100}) sepia(${Math.max(0, adj.suhu) / 200})`].join(' ');
   let drawn = false;
-  if (seg.file.kind === 'image') drawn = drawCover(ctx, loadImage(seg.file), W, H, zoom + beatPulse, seg.panX * segT);
-  else drawn = drawCover(ctx, curVid, W, H, zoom + beatPulse, seg.panX * segT);
+  const panNow = (seg.panFrom ?? 0) + ((seg.panTo ?? seg.panX ?? 0) - (seg.panFrom ?? 0)) * segT;
+  if (seg.file.kind === 'image') drawn = drawCover(ctx, loadImage(seg.file), W, H, zoom + beatPulse, panNow);
+  else drawn = drawCover(ctx, curVid, W, H, zoom + beatPulse, panNow);
   ctx.restore();
   if (drawn) saveSnapshot(cv);
   else if (!drawSnapshot(ctx, W, H)) {
@@ -1222,7 +1260,7 @@ function drawFrame(t) {
   drawSelection(ctx, W, H, st, b);
 }
 function drawOverlayEffect(ctx, W, H, st, t, b) {
-  const e = energyAt(b.analysis, t);
+  const e = jedugPulse(b.analysis, t); // denyut hanya di kick kuat
   if (st.overlay !== 'none' && !st.hidden.overlay) {
     const a = st.overlayStrength / 100 * (st.overlayOpacity ?? 100) / 100;
     if (st.overlay === 'vignette') { const g = ctx.createRadialGradient(W/2, H/2, H*0.35, W/2, H/2, H*0.95); g.addColorStop(0, 'rgba(0,0,0,0)'); g.addColorStop(1, `rgba(0,0,0,${0.75*a})`); ctx.fillStyle = g; ctx.fillRect(0,0,W,H); }
@@ -1243,8 +1281,8 @@ function drawOverlayEffect(ctx, W, H, st, t, b) {
   if (!st.hidden.effect) {
     const a = st.effectStrength / 100 * (st.effectOpacity ?? 100) / 100;
     for (const fx of activeEffects(st)) {
-    if (fx === 'flash' && e > 0.82) { ctx.fillStyle = `rgba(255,255,255,${(e-0.82)*2.2*a})`; ctx.fillRect(0,0,W,H); }
-    if (fx === 'glitch' && e > 0.78) { const r = mulberry32(Math.floor(t*24)); for (let i=0;i<5;i++){ const y=r()*H; ctx.fillStyle=`rgba(${r()>0.5?'255,60,80':'60,220,255'},${0.35*a})`; ctx.fillRect((r()-0.5)*30*a, y, W, 3+r()*8);} }
+    if (fx === 'flash' && e > 0.55) { ctx.fillStyle = `rgba(255,255,255,${(e-0.82)*2.2*a})`; ctx.fillRect(0,0,W,H); }
+    if (fx === 'glitch' && e > 0.6) { const r = mulberry32(Math.floor(t*24)); for (let i=0;i<5;i++){ const y=r()*H; ctx.fillStyle=`rgba(${r()>0.5?'255,60,80':'60,220,255'},${0.35*a})`; ctx.fillRect((r()-0.5)*30*a, y, W, 3+r()*8);} }
     if (fx === 'jedug') { ctx.fillStyle = `rgba(20,200,184,${0.10*a*e})`; ctx.fillRect(0,0,W,H); }
     if (fx === 'colorful' || fx === 'hue') { const hue = (t*40)%360; ctx.fillStyle = `hsla(${hue},90%,60%,${0.14*a})`; ctx.fillRect(0,0,W,H); }
     if (fx === 'spotlight' || fx === 'bluredge') { const g = ctx.createRadialGradient(W/2,H/2,10,W/2,H/2,H*0.8); g.addColorStop(0,`rgba(255,240,200,${0.28*a})`); g.addColorStop(1,'rgba(0,0,0,0.35)'); ctx.fillStyle=g; ctx.fillRect(0,0,W,H); }
@@ -1298,8 +1336,8 @@ function drawOverlayEffect(ctx, W, H, st, t, b) {
     ctx.save(); ctx.globalAlpha = a;
     if (l.kind === 'effect') {
       if (l.type === 'colorful') { ctx.fillStyle = `hsla(${(t*40)%360},90%,60%,0.16)`; ctx.fillRect(0,0,W,H); }
-      else if (l.type === 'flash' && e > 0.82) { ctx.fillStyle = `rgba(255,255,255,${(e-0.82)*2.2})`; ctx.fillRect(0,0,W,H); }
-      else if (l.type === 'glitch' && e > 0.78) { const r = mulberry32(Math.floor(t*24)+99); for (let i=0;i<5;i++){ ctx.fillStyle = i%2?'rgba(255,60,80,0.35)':'rgba(60,220,255,0.35)'; ctx.fillRect((r()-0.5)*30, r()*H, W, 3+r()*8);} }
+      else if (l.type === 'flash' && e > 0.55) { ctx.fillStyle = `rgba(255,255,255,${(e-0.82)*2.2})`; ctx.fillRect(0,0,W,H); }
+      else if (l.type === 'glitch' && e > 0.6) { const r = mulberry32(Math.floor(t*24)+99); for (let i=0;i<5;i++){ ctx.fillStyle = i%2?'rgba(255,60,80,0.35)':'rgba(60,220,255,0.35)'; ctx.fillRect((r()-0.5)*30, r()*H, W, 3+r()*8);} }
       else if (l.type === 'jedug') { ctx.fillStyle = `rgba(20,200,184,${0.10*e})`; ctx.fillRect(0,0,W,H); }
       else if (l.type === 'spotlight') { const g = ctx.createRadialGradient(lx,ly,10,lx,ly,H*0.8*lsize); g.addColorStop(0,'rgba(255,240,200,0.30)'); g.addColorStop(1,'rgba(0,0,0,0.35)'); ctx.fillStyle=g; ctx.fillRect(0,0,W,H); }
     } else if (l.kind === 'overlay') {
@@ -1435,7 +1473,7 @@ const STICKERS = { subscribe: ['🔔', 'SUBSCRIBE'], like: ['👍', 'LIKE'], lon
   speaker: ['🔊', 'Speaker'], mikrofon: ['🎤', 'Mikrofon'], headphone: ['🎧', 'Headphone'], notmusik: ['♪', 'Musik'] };
 function drawSticker(ctx, W, H, st, t, b) {
   const s = STICKERS[st.sticker]; if (!s) return;
-  const pulse = 1 + energyAt(b.analysis, t) * 0.08;
+  const pulse = 1 + jedugPulse(b.analysis, t) * 0.08;
   const size = st.stickerSize * pulse;
   const x = st.stickerX / 100 * W, y = st.stickerY / 100 * H;
   const bw = size * 2.3, bh = size * 0.72;
@@ -2019,14 +2057,18 @@ const EFFECTS = [['none', 'Tidak Ada', 'linear-gradient(135deg,#222,#444)'], ['c
   ['kaleido','Kaleidoscope','conic-gradient(#f43f5e,#f59e0b,#22c55e,#3b82f6,#f43f5e)'],['strobe','Strobe Lembut','linear-gradient(135deg,#fff,#64748b)'],
   ['bluredge','Blur Tepi','radial-gradient(circle,#cbd5e1,#111)'],['sharpen','Sharpen','linear-gradient(135deg,#e2e8f0,#334155)'],
   ['satpulse','Saturasi Berdenyut','linear-gradient(135deg,#ec4899,#f59e0b)'],['hue','Hue Geser','linear-gradient(90deg,#ef4444,#eab308,#22c55e,#3b82f6,#a855f7)']];
-const EFFECT_AUTO_POOL=['jedug','flash','glitch','colorful','shake','pulse','chromatic','strobe','satpulse','hue','spotlight'];
+const EFFECT_AUTO_POOL=['jedug','flash','glitch','colorful','shake','pulse','chromatic','satpulse','spotlight'];
 function activeEffects(st){ if(st.effectMode==='multi') return (st.effectSet||[]).filter(x=>x!=='none');
   if(st.effectMode==='auto') return (st.effectAutoSet&&st.effectAutoSet.length?st.effectAutoSet:[st.effect]).filter(x=>x&&x!=='none');
   return st.effect&&st.effect!=='none'?[st.effect]:[]; }
-function assignEffectParticleAuto(batches){ (batches||[]).forEach((b,i)=>{ const st=b.settings; if(!st)return;
-  const r=mulberry32((b.seed||1)^0x3d7a^(i*271));
-  if(st.effectMode==='auto'){ const pool=[...EFFECT_AUTO_POOL]; st.effectAutoSet=[];
-    for(let k=0;k<3;k++) st.effectAutoSet.push(pool.splice(Math.floor(r()*pool.length),1)[0]); }
+function assignEffectParticleAuto(batches){ const seenFx=new Set(); (batches||[]).forEach((b,i)=>{ const st=b.settings; if(!st)return;
+  let r=mulberry32((b.seed||1)^0x3d7a^(i*271));
+  if(st.effectMode==='auto'){ let attempt=0;
+    do { r=mulberry32((b.seed||1)^0x3d7a^(i*271)^(attempt*104729)); const pool=[...EFFECT_AUTO_POOL]; st.effectAutoSet=[];
+      for(let k=0;k<3;k++) st.effectAutoSet.push(pool.splice(Math.floor(r()*pool.length),1)[0]);
+      attempt++; } while(seenFx.has([...st.effectAutoSet].sort().join('+')) && attempt<40);
+    seenFx.add([...st.effectAutoSet].sort().join('+'));
+    st.effectStrength=45+Math.floor(r()*40); }
   ensureParticles(st);
   [st.particles1,st.particles2].forEach((p,pi)=>{ if(p.mode==='auto'){ const pool=PARTICLE_TYPES.map(x=>x[0]);
     p.type=pool[Math.floor(r()*pool.length)]; p.set=[p.type]; } });
@@ -2061,9 +2103,7 @@ function assignBatchVariation(batches) {
         const pal=palettes[Math.floor(r()*palettes.length)];
         st.spectrumColor1=pal[0]; st.spectrumColor2=pal[1]; st.spectrumColor3=pal[2];
         st.filter=filters[Math.floor(r()*filters.length)];
-        st.sticker=stickers[Math.floor(r()*stickers.length)];
-        st.spectrumX=42+Math.floor(r()*17); st.spectrumY=78+Math.floor(r()*13);
-        st.stickerX=76+Math.floor(r()*16); st.stickerY=10+Math.floor(r()*16);
+        st.spectrumX=42+Math.floor(r()*17); st.spectrumY=78+Math.floor(r()*13); // stiker tidak diacak/ditambahkan
       }
       sig=[st.transitionMode,st.overlay,activeEffects(st).join('+'),
         st.particles1&&st.particles1.type,st.particles2&&st.particles2.type,
@@ -2075,11 +2115,11 @@ function assignBatchVariation(batches) {
   });
 }
 function assignOverlayAuto(batches) {
-  let last='';
+  const seen=new Set();
   (batches||[]).forEach((b,i)=>{ if(!b.settings || b.settings.overlayMode!=='auto') return;
-    const r=mulberry32((b.seed||1)^0x77c1^(i*131)); let pick;
-    do { pick=OVERLAY_AUTO_POOL[Math.floor(r()*OVERLAY_AUTO_POOL.length)]; } while(pick===last);
-    b.settings.overlay=pick; last=pick; });
+    const r=mulberry32((b.seed||1)^0x77c1^(i*131)); let pick, guard=0;
+    do { pick=OVERLAY_AUTO_POOL[Math.floor(r()*OVERLAY_AUTO_POOL.length)]; } while(seen.has(pick) && ++guard<40);
+    b.settings.overlay=pick; seen.add(pick); });
 }
 const PARTICLE_TYPES = [['debu','Debu Emas'],['salju','Salju'],['api','Api'],['bintang','Bintang'],['gelembung','Gelembung'],['daun','Daun'],['confetti','Confetti'],['neon','Percikan Neon'],['hujancahaya','Hujan Cahaya']];
 const PARTICLES = [['none', 'Tidak Ada'], ...PARTICLE_TYPES];
@@ -2184,7 +2224,7 @@ function panelSpectrum() {
 }
 function panelStickers() {
   const st = batchSettings();
-  return `<h2>Stickers</h2><div class="sub">Stiker berdenyut mengikuti beat.</div>
+  return `<h2>Stickers</h2><div class="sub">Opsional: stiker tidak ditambahkan otomatis. Tambah sendiri bila mau.</div>
   <div class="group"><h3>Pilih Stiker</h3>
     <div class="cards">
       <button class="card ${st.sticker === 'none' ? 'active' : ''}" data-card="sticker" data-val="none"><span class="emo">∅</span>Tidak Ada</button>
@@ -2206,8 +2246,8 @@ function panelFilters() {
     <div class="note">Kekuatan tercatat per batch; tampilan filter mengikuti pilihan.</div></div>`;
 }
 const TRANSITION_LIST = [['fade','Fade'],['blur','Blur'],['whip','Whip'],['split','Split'],['glitch','Glitch RGB'],['lightleak','Light Leak'],['zoom','Zoom'],['rotasi','Rotasi'],['geser','Geser Dorong'],['iris','Iris Lingkaran'],['wipediag','Wipe Diagonal'],['pixelize','Pixelize'],['radial','Radial'],['squeeze','Squeeze'],['cover','Cover'],['uncover','Uncover'],['clock','Clock Wipe'],['fadehitam','Fade Hitam'],['none','Potong Langsung']];
-const TRANS_STRONG = ['whip','glitch','zoom','split','rotasi','geser','pixelize','squeeze','cover'];
-const TRANS_CALM = ['fade','blur','lightleak','iris','wipediag','radial','uncover','clock'];
+const TRANS_STRONG = ['zoom','whip','geser','cover','fade','blur']; // auto mulus; glitch/split/pixelize hanya pilihan manual
+const TRANS_CALM = ['fade','blur','lightleak','iris','zoom','geser'];
 function assignTransitions(b) {
   if (!b || !b.segments || b.mode === 'L1') return; // L1 Reverse/Mix transisinya tetap lembut
   const st = b.settings, r = mulberry32((b.seed || 1) ^ 0x51ab);
@@ -2430,6 +2470,7 @@ function buildPlan(job) {
   const { w, h } = outputSize();
   // analysis gabungan: beat sudah absolut terhadap awal batch.
   const beats = ((b.analysis && b.analysis.beats) || []).filter(bt => bt > 0 && bt < b.duration);
+  const jedugBeats = ((b.analysis && b.analysis.jedugBeats) || []).filter(jb => jb.t > 0 && jb.t < b.duration);
   return {
     duration: b.duration,
     title: job.name,
@@ -2441,13 +2482,13 @@ function buildPlan(job) {
     segments: b.segments.map(seg => ({
       path: seg.file.path, kind: seg.file.kind, start: seg.start, end: seg.end,
       srcStart: seg.srcStart || 0, reverse: !!seg.reverse,
-      zoomFrom: seg.zoomFrom, zoomTo: seg.zoomTo, zoomPeak: seg.zoomPeak || null, panX: seg.panX,
+      zoomFrom: seg.zoomFrom, zoomTo: seg.zoomTo, zoomPeak: seg.zoomPeak || null, panX: seg.panX, panFrom: seg.panFrom ?? null, panTo: seg.panTo ?? null,
       transIn: seg.transIn || null, transDur: seg.transDur || null, flash: !!seg.flash, flashStrength: seg.flashStrength || 0, rampExp: seg.rampExp || 1, rate: seg.rate || 1, slowmo: !!seg.slowmo,
     })),
     songs: b.songs.map(song => ({ path: song.path, duration: song.duration || 0, filler: !!song.filler,
       title: song.name.replace(/\.[^.]+$/, '') })),
     audioInfo: b.audioInfo || { fresh: b.songs.length, filler: 0, fillerNames: [] },
-    beats,
+    beats, jedugBeats,
     settings: JSON.parse(JSON.stringify(b.settings)),
   };
 }
@@ -3274,6 +3315,6 @@ function init() {
     if (e.key === ' ' && !/INPUT|TEXTAREA|SELECT|BUTTON/.test(document.activeElement.tagName)) { e.preventDefault(); S.playing ? stopPlayback() : startPlayback(); }
   });
   // Hook uji sandbox (tidak mengubah perilaku pengguna).
-  window.__sjTest = { S, buildBatches, setBatches, selectBatch, drawFrame, seekBatch, addBatchesToQueue, renderQueue, segmentAt, licenseOpen, loadLicense, setMenu, ELEMENTS, elementAt, selectedElement, buildPlan, applyAutoStyle, AUTO_STYLES, analyzeSongs, previewStats, releaseFolders, setPreviewQuality, createProject, openProject, newProject, loadProjects, getProject: () => S.project, renderingPanelHtml, gpuLabel, setOutputDir: (d) => { outputDir = d; }, refreshEncoderInfo, getPreviewQuality: () => previewQuality, PREVIEW_QUALITIES, persistQueue, restoreQueue, jobErrorDetail, updateRenderingPopup, checkUpdatePopup };
+  window.__sjTest = { S, buildBatches, setBatches, selectBatch, drawFrame, seekBatch, addBatchesToQueue, renderQueue, segmentAt, licenseOpen, loadLicense, setMenu, ELEMENTS, elementAt, selectedElement, buildPlan, applyAutoStyle, AUTO_STYLES, analyzeSongs, previewStats, releaseFolders, setPreviewQuality, createProject, openProject, newProject, loadProjects, getProject: () => S.project, renderingPanelHtml, gpuLabel, setOutputDir: (d) => { outputDir = d; }, refreshEncoderInfo, getPreviewQuality: () => previewQuality, PREVIEW_QUALITIES, persistQueue, restoreQueue, jobErrorDetail, updateRenderingPopup, checkUpdatePopup, jedugPulse, autoCutSegments, assignEffectParticleAuto, assignBatchVariation, defaultBatchSettings, activeEffects, analyzeAudio };
 }
 document.addEventListener('DOMContentLoaded', init);
