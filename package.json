@@ -1,6 +1,6 @@
 {
   "name": "tool-render-sekawan-jaya",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Tool Render Sekawan Jaya - editor render video musik otomatis",
   "author": "Sekawan Jaya Multimedia",
   "main": "src/main.js"
