@@ -1,5 +1,5 @@
 'use strict';
-/* Tool Render Sekawan Jaya v1.4.2 — sumber bersih.
+/* Tool Render Sekawan Jaya v1.4.3 — sumber bersih.
    Aturan inti: mulai bersih (batch tidak dimuat dari sesi lama),
    preview hanya bahan folder lokal sesi ini, klip menutup durasi
    audio penuh tanpa jeda, satu state untuk preview dan render. */
@@ -261,7 +261,7 @@ async function copyText(text, okMsg) {
   toast(ok ? okMsg : 'Salin gagal. Blok teks detail lalu tekan Ctrl+C.', !ok, 8000);
 }
 function jobErrorDetail(job) {
-  return ['Tool Render Sekawan Jaya v1.4.2 — Detail Error Render',
+  return ['Tool Render Sekawan Jaya v1.4.3 — Detail Error Render',
     `Job: ${job.name || '-'}`, `Proyek: ${job.projectName || '-'}`,
     `Status: ${job.status || '-'}`, `Sebab: ${job.message || '-'}`,
     `Output: ${job.outputPath || '-'}`, `Encoder: ${job.encoder || '-'}`,
