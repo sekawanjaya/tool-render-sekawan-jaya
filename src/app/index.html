@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tool Render Sekawan Jaya</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="lockScreen" class="lock hidden">
+  <div class="lock-card">
+    <div class="lock-logo">SJ</div>
+    <h1>Sekawan Jaya Multimedia</h1>
+    <p class="lock-sub">Tool Render Sekawan Jaya terkunci. Klik ikon kunci untuk lisensi.</p>
+    <p class="lock-motto">Jangan menyerah dalam proses jadi YouTuber. Terus berjuang dan berdoa, hasilmu menanti.</p>
+  </div>
+</div>
+
+<div id="app" class="app hidden">
+  <header class="topbar">
+    <div class="brand"><span class="brand-badge">SJ</span><span class="brand-name">Tool Render Sekawan Jaya</span><span class="ver">v1.4.1</span></div>
+    <div id="projectInfo" class="project-info">Proyek baru · belum ada bahan</div>
+    <div class="top-actions">
+      <span id="gpuInfo" class="gpu-info" title="Tingkat perangkat"></span>
+      <button id="btnProjects" class="btn btn-ghost" title="Buka proyek lama">Proyek</button>
+      <button id="btnNewProject" class="btn btn-ghost" title="Mulai proyek baru bersih">＋ New Project</button>
+      <button id="btnQueueTop" class="btn btn-ghost">Antrean <span id="queueCount" class="pill">0</span></button>
+      <button id="btnRenderTop" class="btn btn-primary">Render Antrean</button>
+    </div>
+  </header>
+
+  <div class="work">
+    <nav id="sidebar" class="sidebar"></nav>
+    <section class="panel-wrap">
+      <div id="panel" class="panel"></div>
+    </section>
+    <section class="stage">
+      <div class="preview-box" id="previewBox">
+        <canvas id="preview"></canvas>
+        <div id="previewEmpty" class="preview-empty">Pilih Folder Visual dan Folder Audio, lalu Acak &amp; Susun.<br>Preview hanya memakai bahan folder lokalmu.</div>
+      </div>
+      <div class="transport">
+        <button id="btnPlay" class="btn btn-round" title="Putar / Jeda">▶</button>
+        <span id="timeLabel" class="time-label">0:00 / 0:00</span>
+        <input id="seek" type="range" min="0" max="1000" value="0" class="seek">
+        <label class="muted" style="white-space:nowrap">Preview
+          <select id="previewQuality" title="Kualitas preview, tidak mengubah hasil render">
+            <option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option>
+          </select></label>
+        <span id="batchLabel" class="batch-label">Belum ada batch</span>
+      </div>
+    </section>
+  </div>
+
+  <section class="timeline-wrap">
+    <div class="batch-row">
+      <span class="batch-row-title">Batch</span>
+      <div id="batchChips" class="batch-chips"><span class="muted">Belum ada batch terkunci</span></div>
+    </div>
+    <div class="tl-tools">
+      <button class="btn btn-small" id="tlFit">Fit</button>
+      <button class="btn btn-small" id="tlZoomOut">−</button>
+      <span id="tlZoomLabel" class="muted">100%</span>
+      <button class="btn btn-small" id="tlZoomIn">+</button>
+      <button class="btn btn-small" id="tlDeleteItem">Hapus Item Terpilih</button>
+      <button class="btn btn-small btn-danger-ghost" id="tlClear">Hapus Semua Batch</button>
+      <span id="tlInfo" class="muted tl-info"></span>
+    </div>
+    <div id="timeline" class="timeline"></div>
+  </section>
+</div>
+
+<button id="btnLicense" class="license-fab" title="Lisensi">🔒</button>
+<div id="renderingPopupRoot"></div>
+<div id="modalRoot"></div>
+<div id="toastRoot" class="toast-root"></div>
+
+<script src="./app.js"></script>
+</body>
+</html>
