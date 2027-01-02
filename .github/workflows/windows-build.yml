@@ -1,34 +1,61 @@
 name: Windows Build
-
 on:
-  workflow_dispatch:
   push:
     branches: [main]
-
+    tags: ['v*']
+  workflow_dispatch:
 permissions:
-  contents: read
-
+  contents: write
 jobs:
   build-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-      - name: Install PyInstaller
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install pyinstaller
-      - name: Build EXE
-        run: pyinstaller --onefile --name ToolRenderSekawanJaya main.py
-      - name: Test EXE
+          node-version: '20'
+      - name: Uji updater dan sintaks
         shell: pwsh
         run: |
-          .\dist\ToolRenderSekawanJaya.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check src/main.js
+          node --check src/ffmpeg-render.js
+          node --check src/updater.js
+          node --check src/app/app.js
+      - name: Ambil Electron dan FFmpeg Windows
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://github.com/electron/electron/releases/download/v33.4.11/electron-v33.4.11-win32-x64.zip -OutFile electron.zip
+          Invoke-WebRequest https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip -OutFile ffmpeg.zip
+          Expand-Archive electron.zip -DestinationPath dist/win-unpacked -Force
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-extract -Force
+      - name: Rakit payload aplikasi asli
+        shell: pwsh
+        run: |
+          Rename-Item dist/win-unpacked/electron.exe "Tool Render Sekawan Jaya.exe"
+          New-Item -ItemType Directory -Force dist/win-unpacked/resources/app | Out-Null
+          Copy-Item package.json dist/win-unpacked/resources/app/package.json
+          Copy-Item -Recurse src dist/win-unpacked/resources/app/src
+          New-Item -ItemType Directory -Force dist/win-unpacked/resources/ffmpeg, dist/win-unpacked/resources/fonts | Out-Null
+          $ff = Get-ChildItem -Recurse ffmpeg-extract -Filter ffmpeg.exe | Select-Object -First 1
+          Copy-Item $ff.FullName dist/win-unpacked/resources/ffmpeg/ffmpeg.exe
+          Copy-Item src/fonts/DejaVuSans-Bold.ttf dist/win-unpacked/resources/fonts/
+          & dist/win-unpacked/resources/ffmpeg/ffmpeg.exe -hide_banner -encoders | Select-String "libx264|h264_nvenc|h264_qsv|h264_amf"
+      - name: Build full installer NSIS
+        shell: pwsh
+        run: |
+          choco install nsis -y --no-progress
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          New-Item -ItemType Directory -Force out | Out-Null
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DOUTDIR="$PWD\out" build/installer.nsi
+          Get-ChildItem out
       - uses: actions/upload-artifact@v4
         with:
           name: ToolRenderSekawanJaya-Windows
-          path: dist/ToolRenderSekawanJaya.exe
-          if-no-files-found: error
+          path: out/*.exe
+      - name: Terbitkan release saat tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.exe
+            update-*.csjupdate
