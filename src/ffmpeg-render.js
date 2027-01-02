@@ -1,4 +1,4 @@
-// Tool Render Sekawan Jaya v1.4.1 — mesin render FFmpeg beneran.
+// Tool Render Sekawan Jaya v1.4.2 — mesin render FFmpeg beneran.
 // Tidak lagi merekam canvas realtime: rencana batch (plan) diterjemahkan
 // ke filtergraph FFmpeg, encoder GPU perangkat diutamakan
 // (NVENC/QSV/AMF/VideoToolbox) dengan fallback CPU libx264.
@@ -54,6 +54,16 @@ const ENCODER_ORDER = [
    SDK baru dan B-frame; preset 'fast' + bf 0 diterima driver lama
    maupun baru. */
 function encoderArgs(encoder, output) {
+  const variant = encoder.variant || 0;
+  if (variant >= 2) { const bk = clamp(num(output && output.bitrateK, 5000), 400, 50000);
+    return ['-c:v', encoder.id, '-pix_fmt', 'yuv420p', '-b:v', `${bk}k`, '-maxrate', `${bk}k`, '-bufsize', `${bk * 2}k`]; }
+  if (variant === 1) { const bk = clamp(num(output && output.bitrateK, 5000), 400, 50000);
+    const a = ['-c:v', encoder.id, '-pix_fmt', 'yuv420p'];
+    if (encoder.id === 'libx264') a.push('-preset', 'ultrafast');
+    else if (encoder.id === 'h264_amf') a.push('-quality', 'speed');
+    else if (encoder.id === 'h264_nvenc') a.push('-preset', 'hp');
+    else if (encoder.id === 'h264_qsv') a.push('-preset', 'veryfast');
+    a.push('-b:v', `${bk}k`, '-maxrate', `${bk}k`, '-bufsize', `${bk * 2}k`); return a; }
   const bitrateK = clamp(num(output && output.bitrateK, 5000), 400, 50000);
   const cbr = output && output.mode === 'CBR';
   const a = ['-c:v', encoder.id, '-pix_fmt', 'yuv420p', '-profile:v', 'high'];
@@ -109,14 +119,19 @@ async function probeEncoders(ffmpeg, output, onStage) {
     // encoder terdaftar belum tentu GPU-nya ada, drivernya jalan, atau
     // sanggup resolusi/bitrate yang dipilih pengguna.
     const frames = Math.max(24, Math.round(spec.fps * 2));
-    const t0 = Date.now();
-    const test = await runCapture(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin',
-      '-f', 'lavfi', '-i', `testsrc2=s=${spec.w}x${spec.h}:r=${spec.fps}:d=2`,
-      '-frames:v', String(frames),
-      ...encoderArgs(cand, spec), '-f', 'null', '-'], 60000);
-    if (test.ok) {
-      const secs = Math.max(0.05, (Date.now() - t0) / 1000);
-      available.push({ ...cand, proven: true, speedFps: Math.round(frames / secs) });
+    // Bila argumen penuh ditolak driver lama (mis. AMF Vega 3),
+    // coba varian lebih sederhana sebelum menyerah ke CPU.
+    for (let variant = 0; variant < 3; variant++) {
+      const t0 = Date.now();
+      const test = await runCapture(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin',
+        '-f', 'lavfi', '-i', `testsrc2=s=${spec.w}x${spec.h}:r=${spec.fps}:d=2`,
+        '-frames:v', String(frames),
+        ...encoderArgs({ ...cand, variant }, spec), '-f', 'null', '-'], 60000);
+      if (test.ok) {
+        const secs = Math.max(0.05, (Date.now() - t0) / 1000);
+        available.push({ ...cand, variant, proven: true, speedFps: Math.round(frames / secs) });
+        break;
+      }
     }
   }
   // Encoder tercepat yang terbukti jalan pada ukuran output dipakai
@@ -271,18 +286,18 @@ function buildRenderArgs(plan, opts) {
       // Rentang sumber segmen mundur termasuk ekor transisi berikutnya:
       // [srcStart-trans, srcStart+len] dibalik di filter.
       const nextTrans = i < segs.length - 1 ? transOf(i + 1).dur : 0;
-      args.push('-ss', Math.max(0, num(seg.srcStart) - nextTrans).toFixed(3),
+      args.push('-threads', '1', '-ss', Math.max(0, num(seg.srcStart) - nextTrans).toFixed(3),
         '-t', need.toFixed(3), '-i', seg.path);
     } else if (num(seg.srcDur) > 0 && num(seg.srcStart) + need <= num(seg.srcDur) + 0.05) {
       // Seek di input: FFmpeg langsung lompat ke titik mulai, tidak
       // men-decode footage dari awal hanya untuk dibuang trim.
-      args.push('-ss', Math.max(0, num(seg.srcStart)).toFixed(3), '-t', need.toFixed(3), '-i', seg.path);
+      args.push('-threads', '1', '-ss', Math.max(0, num(seg.srcStart)).toFixed(3), '-t', need.toFixed(3), '-i', seg.path);
       seg._seeked = true;
     } else {
       // Loop dulu, titik mulai dipotong di filter (trim start) agar
       // segmen yang melewati akhir footage menyambung dari awal,
       // bukan berhenti dan memendekkan hasil render.
-      args.push('-stream_loop', '-1', '-i', seg.path);
+      args.push('-threads', '1', '-stream_loop', '-1', '-i', seg.path);
     }
   });
   const songInput0 = segs.length;
@@ -291,7 +306,7 @@ function buildRenderArgs(plan, opts) {
   let logoInput = -1;
   if (st.logo && st.logo.path && !st.hidden?.logo) {
     logoInput = songInput0 + plan.songs.length;
-    args.push('-loop', '1', '-framerate', String(FPS), '-t', D.toFixed(3), '-i', st.logo.path);
+    args.push('-loop', '1', '-framerate', '2', '-t', D.toFixed(3), '-i', st.logo.path);
   }
   let extraInput = songInput0 + plan.songs.length + (logoInput >= 0 ? 1 : 0);
   const needLight = (st.overlay === 'lightleak' && !st.hidden?.overlay) || (st.effect === 'spotlight' && !st.hidden?.effect);
@@ -299,7 +314,7 @@ function buildRenderArgs(plan, opts) {
   if (needLight) {
     lightInput = extraInput++;
     const c0 = st.overlay === 'lightleak' ? '0xffb45a' : '0xfff2c8';
-    args.push('-f', 'lavfi', '-i', `gradients=s=${Math.max(120, Math.round(W / 4 / 2) * 2)}x${Math.max(68, Math.round(H / 4 / 2) * 2)}:c0=${c0}:c1=0x000000:nb_colors=2:speed=0.0001:d=${D.toFixed(2)}:r=${FPS}`);
+    args.push('-f', 'lavfi', '-i', `gradients=s=${Math.max(120, Math.round(W / 4 / 2) * 2)}x${Math.max(68, Math.round(H / 4 / 2) * 2)}:c0=${c0}:c1=0x000000:nb_colors=2:speed=0.0001:d=${D.toFixed(2)}:r=${Math.max(10, Math.ceil(FPS / 2))}`);
   }
   const particleSlots = [st.particles1, st.particles2].filter(Boolean);
   const legacyParticles = !particleSlots.length && st.particles && st.particles !== 'none';
@@ -308,7 +323,7 @@ function buildRenderArgs(plan, opts) {
     const n = legacyParticles ? 1 : particleSlots.length;
     for (let i=0;i<n;i++){ particleInputs.push(extraInput++);
       const pw = Math.max(120, Math.round(W / 4 / 2) * 2), ph = Math.max(68, Math.round(H / 4 / 2) * 2);
-      args.push('-f', 'lavfi', '-i', `color=c=black:s=${pw}x${ph}:r=${FPS}:d=${D.toFixed(2)}`); }
+      args.push('-f', 'lavfi', '-i', `color=c=black:s=${pw}x${ph}:r=${Math.max(10, Math.ceil(FPS / 2))}:d=${D.toFixed(2)}`); }
   }
 
   /* --- filter tiap segmen: cover + zoom/pan mengikuti rencana --- */
@@ -334,14 +349,21 @@ function buildRenderArgs(plan, opts) {
     // Faktor cover menjaga aspek sumber apa pun; crop akhir jendela
     // output. Visual sama, kerja per frame jauh lebih ringan.
     const ramp = clamp(num(seg.rampExp, 1), 0.4, 2.2);
-    const zExpr = Math.abs(z1 - z0) > 0.008
-      ? `(${z0.toFixed(3)}+(${(z1 - z0).toFixed(3)})*pow(min(t/${len.toFixed(3)}\\,1)\,${ramp.toFixed(2)}))`
+    const zp = seg.zoomPeak ? clamp(num(seg.zoomPeak), 1, 1.8) : null;
+    const zRaw = zp
+      ? `(if(lt(t\\,${(len * 0.7).toFixed(3)})\\,${z0.toFixed(3)}+(${(zp - z0).toFixed(3)})*pow(t/${(len * 0.7).toFixed(3)}\\,${ramp.toFixed(2)})\\,${zp.toFixed(3)}+(${(z1 - zp).toFixed(3)})*((t-${(len * 0.7).toFixed(3)})/${(len * 0.3).toFixed(3)})))`
+      : Math.abs(z1 - z0) > 0.008
+      ? `(${z0.toFixed(3)}+(${(z1 - z0).toFixed(3)})*pow(min(t/${len.toFixed(3)}\\,1)\\,${ramp.toFixed(2)}))`
       : z0.toFixed(3);
-    const evalOpt = Math.abs(z1 - z0) > 0.008 ? ':eval=frame' : '';
+    // Kuantisasi zoom 1/48: dimensi scale tidak berubah tiap frame,
+    // scaler tidak diinisialisasi ulang terus (jauh lebih cepat).
+    const zExpr = `(floor(${zRaw}*48)/48)`;
+    const evalOpt = (zp || Math.abs(z1 - z0) > 0.008) ? ':eval=frame' : '';
     chain.push(`scale=w='trunc(iw*max(${W}*${zExpr}/iw\,${H}*${zExpr}/ih)/2)*2'` +
       `:h='trunc(ih*max(${W}*${zExpr}/iw\,${H}*${zExpr}/ih)/2)*2'${evalOpt}:flags=fast_bilinear`);
-    const pan = clamp(num(seg.panX), -0.2, 0.2);
-    chain.push(`crop=${W}:${H}:x='(iw-${W})/2+${(pan * W).toFixed(1)}*min(t/${len.toFixed(3)}\\,1)':y='(ih-${H})/2'`);
+    const panFrom = seg.panFrom != null ? clamp(num(seg.panFrom), -0.2, 0.2) : 0;
+    const panTo = seg.panTo != null ? clamp(num(seg.panTo), -0.2, 0.2) : clamp(num(seg.panX), -0.2, 0.2);
+    chain.push(`crop=${W}:${H}:x='(iw-${W})/2+${(panFrom * W).toFixed(1)}+${((panTo - panFrom) * W).toFixed(1)}*min(t/${len.toFixed(3)}\\,1)':y='(ih-${H})/2'`);
     chain.push('setsar=1', 'format=yuv420p', 'settb=AVTB');
     graph.push(`[${i}:v]${chain.join(',')}[seg${i}]`);
   });
@@ -384,6 +406,16 @@ function buildRenderArgs(plan, opts) {
     const out = `st${stage++}`;
     graph.push(`[${cur}][${layerLabel}]overlay=x=${Math.round(x)}:y=${Math.round(y)}:format=yuv420[${out}]`);
     cur = out;
+  };
+  // Lapisan berlatar hitam (spectrum): alpha diambil dari luma di
+  // ukuran spectrum saja, lalu overlay yuva420p. Tanpa colorkey RGBA
+  // frame penuh, dan chroma latar tidak bergeser seperti blend screen.
+  const blendLayer = (layerLabel, x, y, opacity = 1) => {
+    const id = stage++;
+    graph.push(`[${layerLabel}]split[alA${id}][alB${id}]`);
+    graph.push(`[alB${id}]extractplanes=y,lut=y='if(gt(val,28),255,0)'[alAlpha${id}]`);
+    graph.push(`[alA${id}][alAlpha${id}]alphamerge,format=yuva420p,colorchannelmixer=aa=${clamp(opacity, 0, 1).toFixed(3)}[alOut${id}]`);
+    overlayLayer(`alOut${id}`, x, y);
   };
   // Mirror/Kaleidoscope SUNGGUHAN: separuh/kuadran gambar dicerminkan.
   // Dulu efek ini hanya menggambar garis silang tengah putih ke hasil
@@ -436,8 +468,17 @@ function buildRenderArgs(plan, opts) {
 
   /* --- overlay & effect --- */
   const _allBeats=(plan.beats||[]).filter(t=>t>0&&t<D); const beats=_allBeats.length>80?_allBeats.filter((_,i)=>i%Math.ceil(_allBeats.length/80)===0).slice(0,80):_allBeats;
-  const beatEnable = beats.length
-    ? beats.map(t => `between(t,${t.toFixed(2)},${(t + 0.16).toFixed(2)})`).join('+') : '0';
+  // Jedug hanya kick kuat terdeteksi (jedugBeats berkekuatan);
+  // proyek lama tanpa data itu memakai beat biasa.
+  const jedugList = (plan.jedugBeats && plan.jedugBeats.length)
+    ? plan.jedugBeats.filter(jb => jb.t > 0 && jb.t < D).slice(0, 400)
+    : beats.map(t => ({ t, s: 0.8 }));
+  const jedugEnable = (minS, maxS, dur) => {
+    const sel = jedugList.filter(jb => jb.s >= minS && jb.s < maxS);
+    return sel.length ? sel.map(jb => `between(t,${jb.t.toFixed(3)},${(jb.t + dur).toFixed(3)})`).join('+') : '0';
+  };
+  const strongEnable = jedugEnable(0.75, 9, 0.14);
+  const beatEnable = jedugList.length ? jedugEnable(0.55, 9, 0.16) : '0';
   if (!st.hidden?.overlay && st.overlay && st.overlay !== 'none') {
     const a = clamp(num(st.overlayStrength, 35), 0, 100) / 100 * clamp(num(st.overlayOpacity, 100), 0, 100) / 100;
     const ox = clamp(num(st.overlayX, 50), 0, 100) / 100 * W, oy = clamp(num(st.overlayY, 50), 0, 100) / 100 * H;
@@ -455,7 +496,7 @@ function buildRenderArgs(plan, opts) {
     } else if (['bokeh','cahaya','salju','debum','hujan'].includes(st.overlay)) {
       applyChain([`noise=alls=${Math.round(10 + a * 34)}:allf=t+u`, `eq=brightness=${(0.03*a).toFixed(3)}:saturation=${(1+0.15*a).toFixed(2)}`]);
     } else if (st.overlay === 'asap') {
-      applyChain([`gblur=sigma=${(1.5+a*3).toFixed(1)}`, `drawbox=x=0:y=0:w=${W}:h=${H}:color=white@${(0.10*a).toFixed(3)}:t=fill`]);
+      applyChain([`eq=brightness=${(0.04*a).toFixed(3)}:contrast=${(1-0.10*a).toFixed(3)}`, `drawbox=x=0:y=0:w=${W}:h=${H}:color=white@${(0.10*a).toFixed(3)}:t=fill`]);
     } else if (st.overlay === 'api') {
       applyChain([`drawbox=x=0:y=${Math.round(H*0.72)}:w=${W}:h=${Math.round(H*0.28)}:color=0xff7a1a@${(0.28*a).toFixed(3)}:t=fill`, `noise=alls=${Math.round(8+a*24)}:allf=t+u`]);
     } else if (st.overlay === 'neon') {
@@ -466,17 +507,21 @@ function buildRenderArgs(plan, opts) {
     const a = clamp(num(st.effectStrength, 50), 0, 100) / 100 * clamp(num(st.effectOpacity, 100), 0, 100) / 100;
     const fxList = st.effectMode==='multi' ? (st.effectSet||[]) : st.effectMode==='auto' ? (st.effectAutoSet||[st.effect]) : [st.effect];
     for (const fx of fxList.filter(x=>x&&x!=='none')) {
-      if (fx==='colorful'||fx==='hue') applyChain([`hue=h='mod(${tExpr}*40,360)':s=${(1+a*0.5).toFixed(2)}`]);
-      else if (fx==='flash'||fx==='strobe') applyChain([`drawbox=x=0:y=0:w=${W}:h=${H}:color=white@${(0.35*a).toFixed(3)}:t=fill:enable='${beatEnable}'`]);
-      else if (fx==='glitch'||fx==='chromatic') applyChain([`rgbashift=rh=${Math.round(6*a)}:bh=${Math.round(-6*a)}:enable='${beatEnable}'`]);
-      else if (fx==='jedug'||fx==='pulse')
-        applyChain([`eq=contrast=${(1+0.16*a).toFixed(3)}:saturation=${(1+0.35*a).toFixed(3)}:brightness=${(0.03*a).toFixed(3)}:enable='${beatEnable}'`]);
+      if (fx==='colorful'||fx==='hue') applyChain([`hue=h='floor(mod(${tExpr}*40,360)/6)*6':s=${(1+a*0.5).toFixed(2)}`]);
+      else if (fx==='flash'||fx==='strobe') applyChain([`drawbox=x=0:y=0:w=${W}:h=${H}:color=white@${(0.35*a).toFixed(3)}:t=fill:enable='${strongEnable}'`]);
+      else if (fx==='glitch'||fx==='chromatic') applyChain([`rgbashift=rh=${Math.round(6*a)}:bh=${Math.round(-6*a)}:enable='${strongEnable}'`]);
+      else if (fx==='jedug'||fx==='pulse') {
+        // Kekuatan mengikuti kick: tier kuat penuh, sedang separuh;
+        // jendela pendek 0,13 dtk = naik cepat, tidak jedug berkala.
+        applyChain([`eq=contrast=${(1+0.18*a).toFixed(3)}:saturation=${(1+0.38*a).toFixed(3)}:brightness=${(0.035*a).toFixed(3)}:enable='${jedugEnable(0.75,9,0.13)}'`]);
+        applyChain([`eq=contrast=${(1+0.09*a).toFixed(3)}:saturation=${(1+0.19*a).toFixed(3)}:brightness=${(0.018*a).toFixed(3)}:enable='${jedugEnable(0.55,0.75,0.13)}'`]);
+      }
       else if (fx==='shake')
         applyChain([`rgbashift=rh=${Math.round(5*a)}:bh=${Math.round(-5*a)}:enable='${beatEnable}'`,
           `eq=contrast=${(1+0.12*a).toFixed(3)}:enable='${beatEnable}'`]);
       else if (fx==='mirror'||fx==='kaleido') mirrorEffect(fx, a);
       else if (fx==='bluredge') applyChain([`vignette=angle=${(Math.PI/4*a).toFixed(3)}:dither=0`]);
-      else if (fx==='sharpen') applyChain([`unsharp=5:5:${(0.8*a).toFixed(2)}:5:5:0`]);
+      else if (fx==='sharpen') applyChain([`eq=contrast=${(1+0.10*a).toFixed(3)}:saturation=${(1+0.12*a).toFixed(3)}`]); // unsharp penuh terukur sangat lambat
       else if (fx==='satpulse') applyChain([`eq=saturation=${(1+0.45*a).toFixed(2)}:eval=frame`]);
       else if (fx==='spotlight') applyChain([`vignette=angle=${(Math.PI/5*(0.4+a)).toFixed(3)}:dither=0`]);
     }
@@ -499,7 +544,7 @@ function buildRenderArgs(plan, opts) {
     const rgb = [1,3,5].map(i=>parseInt(col.slice(i,i+2),16)/255);
     const label = 'part'+pi;
     graph.push(`[${inputIdx}:v]noise=alls=${Math.round(45+Math.min(50,slot.count/3))}:allf=t+u,curves=all='0/0 0.82/0 1/1',format=rgba,colorkey=black:0.12:0.05,`+
-      `colorchannelmixer=rr=${rgb[0].toFixed(2)}:gg=${rgb[1].toFixed(2)}:bb=${rgb[2].toFixed(2)}:aa=${a.toFixed(2)},scale=${W}:${H}:flags=fast_bilinear[${label}]`);
+      `colorchannelmixer=rr=${rgb[0].toFixed(2)}:gg=${rgb[1].toFixed(2)}:bb=${rgb[2].toFixed(2)}:aa=${a.toFixed(2)},scale=${W}:${H}:flags=fast_bilinear,fps=${FPS},format=yuva420p[${label}]`);
     overlayLayer(label, Math.round((clamp(num(slot.x,50),0,100)-50)/100*W), Math.round((clamp(num(slot.y,50),0,100)-50)/100*H));
   });
 
@@ -573,32 +618,28 @@ function buildRenderArgs(plan, opts) {
       // (drawgrid jauh lebih ringan daripada geq per piksel).
       chain.push(`drawgrid=w=${Math.max(2, Math.round(slot))}:h=0:t=${Math.max(1, Math.round(slot - barW))}:color=black@1`);
     }
-    chain.push('format=rgba', 'colorkey=black:0.08:0.04');
+    chain.push('format=yuv420p'); // hitam transparan lewat alpha luma
     if (mirror) chain.push('split[specL][specR]', '[specR]hflip[specRf]',
       `[specL][specRf]hstack=inputs=2`);
-    if ((line === 'center' || mirror) && (st.spectrum === 'bars' || !st.spectrum)) {
-      // Tumbuh atas-bawah dari garis tengah: tumpuk cermin vertikalnya.
-      chain.push('split[specUp][specDn]', '[specDn]vflip[specDnF]',
-        '[specUp][specDnF]overlay=x=0:y=0:format=auto');
-    }
-    chain.push(`colorchannelmixer=aa=${op.toFixed(2)}`);
+    // Center/cermin: cermin vertikal ditempel sebagai lapisan alpha
+    // kedua di posisi sama (blend screen merusak chroma jadi magenta).
+    const centerFlip = (line === 'center' || mirror) && (st.spectrum === 'bars' || !st.spectrum);
+    const cx = clamp(num(st.spectrumX, 50), 0, 100) / 100 * W;
+    const cy = clamp(num(st.spectrumY, 84), 0, 100) / 100 * H;
+    const y = (line === 'center' || mirror) ? cy - sh / 2 : line === 'atas' ? cy : cy - sh;
+    const x = side > 0 ? cx : side < 0 ? cx - sw / 2 : cx - (mirror ? drawW : sw / 2);
     if (glow > 0) {
-      graph.push(`[aspec]${chain.join(',')},split[specMain][specGlowSrc]`);
-      graph.push(`[specGlowSrc]scale=iw/2:ih/2:flags=fast_bilinear,gblur=sigma=${Math.max(1, glow / 4).toFixed(1)},scale=${mirror ? drawW * 2 : drawW}:${sh}:flags=fast_bilinear,colorchannelmixer=aa=0.55[specGlow]`);
-      const cxg = clamp(num(st.spectrumX, 50), 0, 100) / 100 * W;
-      const cyg = clamp(num(st.spectrumY, 84), 0, 100) / 100 * H;
-      const yg = (line === 'center' || mirror) ? cyg - sh / 2 : line === 'atas' ? cyg : cyg - sh;
-      const xg = side > 0 ? cxg : side < 0 ? cxg - sw / 2 : cxg - (mirror ? drawW : sw / 2);
-      graph.push(`[specGlow][specMain]overlay=x=0:y=0:format=auto[specMerged]`);
-      overlayLayer('specMerged', xg, yg);
+      graph.push(`[aspec]${chain.join(',')},split=3[specMain][specGlowSrc][specFlipSrc]`);
+      graph.push(`[specGlowSrc]scale=iw/2:ih/2:flags=fast_bilinear,gblur=sigma=${Math.max(1, glow / 4).toFixed(1)},scale=${mirror ? drawW * 2 : drawW}:${sh}:flags=fast_bilinear,format=yuv420p[specGlow]`);
+      blendLayer('specGlow', x, y, op * 0.55);
     } else {
-      graph.push(`[aspec]${chain.join(',')}[spec]`);
-      const cx = clamp(num(st.spectrumX, 50), 0, 100) / 100 * W;
-      const cy = clamp(num(st.spectrumY, 84), 0, 100) / 100 * H;
-      const y = (line === 'center' || mirror) ? cy - sh / 2 : line === 'atas' ? cy : cy - sh;
-      const x = side > 0 ? cx : side < 0 ? cx - sw / 2 : cx - (mirror ? drawW : sw / 2);
-      overlayLayer('spec', x, y);
+      graph.push(`[aspec]${chain.join(',')},split[specMain][specFlipSrc]`);
     }
+    if (centerFlip) {
+      graph.push('[specFlipSrc]vflip[specFlip]');
+      blendLayer('specFlip', x, y, op);
+    }
+    blendLayer('specMain', x, y, op);
   }
 
   /* --- logo / gambar --- */
@@ -759,8 +800,8 @@ function buildRenderArgs(plan, opts) {
       } else if (l.kind === 'spectrum') {
         const sw2 = Math.max(60, Math.round(W*0.43*lsize/2)*2), sh2 = Math.max(24, Math.round(H*0.16*lsize/2)*2);
         const bars2 = clamp(Math.round(num(l.bars, 32)), 8, 96);
-        graph.push(`[aspecL${specLayerIdx++}]showfreqs=s=${bars2}x${Math.max(24,Math.round(sh2/2/2)*2)}:mode=bar:ascale=sqrt:fscale=log:win_size=512:r=${FPS}:colors=0x14c8b8|0x0ea5e9|0xf5b83d,scale=${sw2}:${sh2}:flags=neighbor,format=rgba,colorkey=black:0.08:0.04,colorchannelmixer=aa=${op.toFixed(2)}[specLayer${specLayerIdx}]`);
-        overlayLayer(`specLayer${specLayerIdx}`, lx-sw2/2, ly-sh2);
+        graph.push(`[aspecL${specLayerIdx++}]showfreqs=s=${bars2}x${Math.max(24,Math.round(sh2/2/2)*2)}:mode=bar:ascale=sqrt:fscale=log:win_size=512:r=${FPS}:colors=0x14c8b8|0x0ea5e9|0xf5b83d,scale=${sw2}:${sh2}:flags=neighbor,format=yuv420p[specLayer${specLayerIdx}]`);
+        blendLayer(`specLayer${specLayerIdx}`, lx-sw2/2, ly-sh2, op);
       }
     }
   }
@@ -775,12 +816,13 @@ function buildRenderArgs(plan, opts) {
   const cbr = plan.output.mode === 'CBR';
   // -/filter_complex membaca graph dari file (pengganti
   // -filter_complex_script yang dihapus di FFmpeg baru, jalan juga di lama).
-  const threads = clamp(Math.round(num(opts.threads, Math.min(8, os.cpus().length))), 1, 16);
+  const threads = clamp(Math.round(num(opts.threads, Math.ceil(os.cpus().length / 2))), 1, 16);
+  const encThreads = clamp(Math.round(num(opts.encodeThreads, Math.ceil(os.cpus().length / 2))), 1, 16);
   args.push('-filter_complex_threads', String(threads), '-/filter_complex', scriptPath,
     '-map', '[vout]', '-map', '[aout]',
     '-t', D.toFixed(3),
     '-r', String(FPS),
-    ...encoderArgs(encoder, plan.output));
+    ...encoderArgs(encoder, plan.output), '-threads', String(encThreads));
   if (opts.pcmAudio) {
     // Potongan antara: audio PCM agar gabung akhir tidak menumpuk
     // priming AAC tiap potongan; AAC 192k di-encode sekali saat gabung
@@ -879,7 +921,7 @@ async function startRenderOnce({ jobId, plan, outputPath, onProgress, _ctx }) {
     const encoder = candidates[attempt];
     try { fs.unlinkSync(partialPath); } catch { /* belum ada */ }
     let args;
-    try { ({ args } = buildRenderArgs(plan, { outputPath: partialPath, encoder, tmpDir, threads: _ctx && _ctx.threads, pcmAudio: !!(_ctx && _ctx.pcmAudio) })); }
+    try { ({ args } = buildRenderArgs(plan, { outputPath: partialPath, encoder, tmpDir, threads: _ctx && _ctx.threads, encodeThreads: _ctx && _ctx.encodeThreads, pcmAudio: !!(_ctx && _ctx.pcmAudio) })); }
     catch (e) {
       lastError = 'Rencana render tidak bisa disiapkan. Kurangi efek/transisi atau susun ulang batch, lalu ulangi job ini.';
       logLine(ctx, `BUILD GAGAL job=${jobId} encoder=${encoder.id} detail=${e.message}`);
@@ -1005,10 +1047,11 @@ async function startRender({ jobId, plan, outputPath, onProgress, logPath }) {
           segments: ch.segs.map(sg => ({ ...sg, start: sg.start - ch.start, end: sg.end - ch.start })),
           songs: songSlices(plan.songs, ch.start, chunkDur),
           beats: (plan.beats || []).filter(t => t >= ch.start && t < ch.start + chunkDur).map(t => t - ch.start),
+          jedugBeats: (plan.jedugBeats || []).filter(jb => jb.t >= ch.start && jb.t < ch.start + chunkDur).map(jb => ({ t: jb.t - ch.start, s: jb.s })),
           settings: st };
         const chunkPath = path.join(tmpDir, `chunk${ci}.mkv`);
         const r = await startRenderOnce({ jobId: `${jobId}-c${ci}`, plan: sub, outputPath: chunkPath,
-          _ctx: { ...ctx, pcmAudio: true, threads: Math.max(2, Math.floor(os.cpus().length / parallel)) },
+          _ctx: { ...ctx, pcmAudio: true, threads: Math.max(1, Math.floor(os.cpus().length / parallel / 2)) || 1, encodeThreads: Math.max(1, Math.ceil(os.cpus().length / parallel / 2)) },
           onProgress: onProgress ? (p) => {
             chunkProgress[ci] = Math.max(chunkProgress[ci], p.progress || 0);
             const done = chunkProgress.reduce((a, b) => a + b, 0) / chunks.length;
